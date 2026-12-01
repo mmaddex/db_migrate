@@ -150,11 +150,16 @@ if [ "$E2E_SUPERUSER" = yes ]; then
   pass "preflight created migration_super_user; ran \"$grant_sql\" as the admin"
 fi
 
-step "preflight blocks tables without a key Bucardo can use"
+step "preflight blocks tables without a key Bucardo can use, and an extension Render lacks that a view uses"
+src -c "CREATE VIEW public.heroku_only_v AS SELECT heroku_ext.pgm_heroku_only() AS v"
 set +e
 out="$(mig /opt/migrate/preflight.sh 2>&1)"; rc=$?
 set -e
+src -c "DROP VIEW public.heroku_only_v"
 [ $rc -ne 0 ] || fail "preflight passed with audit_log lacking a primary key"
+grep -q "BLOCKER: extension pgm_heroku_only isn't available on Render, and public,billing use it: view public.heroku_only_v\. " <<<"$out" \
+  || { echo "$out"; fail "expected a blocker for pgm_heroku_only, naming the view that uses it"; }
+pass "blocked on pgm_heroku_only, which public.heroku_only_v uses"
 blk="$(grep 'BLOCKER: tables without a primary key' <<<"$out")" || { echo "$out"; fail "missing no-PK blocker"; }
 grep -q 'public.audit_log, public.settings\.' <<<"$blk" || { echo "$blk"; fail "blocker should name audit_log and settings"; }
 grep -q 'customer_tags' <<<"$blk" && fail "customer_tags has a unique index Bucardo can use; it must not block"
@@ -212,6 +217,13 @@ for w in "password" "heroku_ext" "materialized views"; do
   grep -q "WARN:.*$w" <<<"$out" || { echo "$out"; fail "expected a warning mentioning '$w'"; }
 done
 pass "passed with expected warnings (colon in password, heroku_ext, materialized views)"
+grep -q "WARN: *extension pgm_heroku_only isn't available on Render\. Nothing in public,billing depends on it, so Load schema skips it" <<<"$out" \
+  || { echo "$out"; fail "expected a warning that Load schema skips pgm_heroku_only"; }
+grep -q 'INFO: *Load schema installs these extensions on Render: .*\bseg, .*pgm_needs_seg' <<<"$out" \
+  || { echo "$out"; fail "expected Load schema to install seg before pgm_needs_seg"; }
+grep -q 'INFO: *Load schema installs these extensions on Render: .*pgm_heroku_only' <<<"$out" \
+  && { echo "$out"; fail "preflight says Load schema installs pgm_heroku_only"; }
+pass "warns that Load schema skips pgm_heroku_only, which nothing uses; seg comes before pgm_needs_seg"
 # pg_dump of the target's major, or the source's when the target is older.
 want_dump=$(( TARGET_PG_MAJOR > SOURCE_PG_MAJOR ? TARGET_PG_MAJOR : SOURCE_PG_MAJOR ))
 grep -q "INFO:    schema.sh will dump with pg_dump $want_dump\$" <<<"$out" || { echo "$out"; fail "expected pg_dump $want_dump"; }
@@ -242,9 +254,15 @@ done
 set +e; mig /opt/migrate/keys.sh add --confirm >/dev/null 2>&1; rc=$?; set -e
 [ $rc -ne 0 ] || fail "keys.sh add ran after the schema was loaded"
 [ "$(dst -c "SELECT count(*) FROM pg_indexes WHERE indexname = 'orders_customer_id_idx'")" = 0 ] || fail "deferred index exists on target"
-[ "$(dst -c "SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto','citext','pg_trgm')")" = 3 ] || fail "extensions missing"
+[ "$(dst -c "SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto','citext','pg_trgm','seg','pgm_needs_seg')")" = 5 ] || fail "extensions missing"
 [ "$(dst -c "SELECT count(*) FROM pg_namespace WHERE nspname = 'heroku_ext'")" = 1 ] || fail "heroku_ext schema missing"
 pass "$n_def indexes deferred; FK and Bucardo key indexes kept; extensions present"
+grep -q "WARN skipped extension pgm_heroku_only: it isn't available on Render, and nothing in public,billing uses it" \
+  "${TMPDIR:-/tmp}/pgm-schema.txt" || fail "schema.sh did not warn that it skipped pgm_heroku_only"
+mig grep -q "^-- skipped: pgm_heroku_only isn't available on Render" /var/lib/migrate/artifacts/schema/extensions.sql \
+  || fail "extensions.sql doesn't note pgm_heroku_only"
+[ "$(dst -c "SELECT count(*) FROM pg_extension WHERE extname = 'pgm_heroku_only'")" = 0 ] || fail "pgm_heroku_only exists on Render"
+pass "skipped pgm_heroku_only with a warning; created seg, then pgm_needs_seg, which requires it"
 owners="$(dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname IN ('public','billing')")"
 [ "$owners" = "$STEP_ROLE" ] || fail "tables belong to $owners after schema.sh, not $STEP_ROLE"
 pass "tables belong to $STEP_ROLE, the role the steps log in as"

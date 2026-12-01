@@ -1,0 +1,6 @@
+# pg-migrate test: an extension the source (Heroku) has and the target
+# (Render) doesn't. docker-compose.yml mounts it into the source only.
+comment = 'pg-migrate test: on Heroku only'
+default_version = '1.0'
+relocatable = true
+trusted = true

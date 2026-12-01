@@ -8,6 +8,9 @@
 # tools for every supported major, from which the scripts pick pg_dump.
 # PG_IMAGE lets you pull through a mirror, e.g.
 # PG_IMAGE=mirror.gcr.io/library/postgres.
+#
+# test/extensions holds two small extensions: pgm_heroku_only, which only the
+# source has (Render lacks it), and pgm_needs_seg, which every database has.
 name: pg-migrate-test
 
 x-tls: &tls
@@ -28,6 +31,10 @@ services:
       POSTGRES_DB: app
     volumes:
       - ./source:/docker-entrypoint-initdb.d:ro
+      - ./extensions/pgm_heroku_only.control:/usr/share/postgresql/${SOURCE_PG_MAJOR:-16}/extension/pgm_heroku_only.control:ro
+      - ./extensions/pgm_heroku_only--1.0.sql:/usr/share/postgresql/${SOURCE_PG_MAJOR:-16}/extension/pgm_heroku_only--1.0.sql:ro
+      - ./extensions/pgm_needs_seg.control:/usr/share/postgresql/${SOURCE_PG_MAJOR:-16}/extension/pgm_needs_seg.control:ro
+      - ./extensions/pgm_needs_seg--1.0.sql:/usr/share/postgresql/${SOURCE_PG_MAJOR:-16}/extension/pgm_needs_seg--1.0.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 2s
@@ -41,8 +48,10 @@ services:
       POSTGRES_DB: postgres
       # test/e2e.sh sets "no" for E2E_SUPERUSER=yes.
       GRANT_REPLICA_ROLE: ${TARGET_GRANT_REPLICA_ROLE:-yes}
-    volumes:
+    volumes: &target-volumes
       - ./target:/docker-entrypoint-initdb.d:ro
+      - ./extensions/pgm_needs_seg.control:/usr/share/postgresql/${TARGET_PG_MAJOR:-17}/extension/pgm_needs_seg.control:ro
+      - ./extensions/pgm_needs_seg--1.0.sql:/usr/share/postgresql/${TARGET_PG_MAJOR:-17}/extension/pgm_needs_seg--1.0.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 2s
@@ -57,8 +66,7 @@ services:
       POSTGRES_PASSWORD: admin-secret
       POSTGRES_DB: postgres
       GRANT_REPLICA_ROLE: "no"
-    volumes:
-      - ./target:/docker-entrypoint-initdb.d:ro
+    volumes: *target-volumes
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 2s

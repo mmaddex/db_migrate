@@ -1,0 +1,7 @@
+# pg-migrate test: requires seg, which sorts after it, so it can only be
+# created on Render after seg. docker-compose.yml mounts it everywhere.
+comment = 'pg-migrate test: requires seg'
+default_version = '1.0'
+relocatable = true
+trusted = true
+requires = 'seg'

@@ -146,9 +146,22 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
 
 1. **Preflight** checks both databases read-only. It blocks on missing
    trigger-disable permission (`SET session_replication_role`), tables
-   without a key Bucardo can use, missing extensions, unreachable databases,
-   a database older than Postgres 14 (pg-migrate supports 14 and above), or
-   a source newer than the image's client tools.
+   without a key Bucardo can use, extensions the schema uses that Render
+   can't create, unreachable databases, a database older than Postgres 14
+   (pg-migrate supports 14 and above), or a source newer than the image's
+   client tools.
+   - **Extensions.** Preflight creates every extension Heroku has on Render
+     in a transaction it rolls back, each in its own savepoint, with the
+     ones others require first (`postgis` before `pgrouting`). Load schema
+     runs the same transaction and commits it. If Render can't create an
+     extension, preflight looks for what in the migrated schemas uses it:
+     column and domain types, defaults, constraints, indexes, views,
+     triggers and function signatures. If something does, it blocks and
+     names those objects. If nothing does, it warns, and Load schema skips
+     the extension. Function bodies aren't checked, so make sure the app
+     doesn't call a skipped extension. Preflight also warns when Render's
+     version is older than Heroku's, or when Render already has the
+     extension in another schema.
    - **Replication keys.** A table needs a primary key, or a unique index
      without a predicate or expressions whose columns hold no NULLs. For the
      others, `keys.sh` writes SQL that adds a surrogate key without locking
@@ -178,7 +191,10 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
        owner (step 5).
      - After the migration, **Remove Render superuser** drops
        `migration_super_user` again (see step 6).
-2. **Schema** loads the Heroku schema into Render *without* its
+2. **Schema** first creates Heroku's extensions on Render, as preflight
+   tried them, skipping with a warning any that Render can't create and
+   nothing uses. `extensions.sql` in the schema artifacts lists what ran and
+   what was skipped. Then it loads the Heroku schema into Render *without* its
    `CREATE INDEX` statements. Constraints stay, and so do the unique indexes
    that foreign keys or Bucardo's keys depend on. When the steps log in as
    the Render superuser, the same transaction gives the user in the Render

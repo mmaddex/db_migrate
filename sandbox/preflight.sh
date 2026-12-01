@@ -233,26 +233,54 @@ else
 fi
 
 # ------------------------------------------------------------- extensions
-while IFS=$'\t' read -r ext ext_schema; do
-  [ -n "$ext" ] || continue
-  avail="$(psql_dst -c "SELECT 1 FROM pg_available_extensions WHERE name = $(lit "$ext")" </dev/null)"
-  if [ "$avail" != 1 ]; then
-    blocker "extension $ext is installed on Heroku but not available on Render"
-    continue
-  fi
-  installed="$(psql_dst -c "SELECT 1 FROM pg_extension WHERE extname = $(lit "$ext")" </dev/null)"
-  if [ "$installed" != 1 ]; then
-    # Trial run inside a transaction that is always rolled back.
-    if ! err="$(extension_sql "$ext" "$ext_schema" | { echo 'BEGIN;'; cat; echo 'ROLLBACK;'; } | psql_dst -f - 2>&1 >/dev/null)"; then
-      blocker "extension $ext is available on Render but this role cannot create it: $(printf '%s' "$err" | grep -m1 ERROR || printf '%s' "$err" | head -n1)"
+# Load schema creates every extension Heroku has on Render, each in its own
+# savepoint (create_extensions). This runs the same transaction and rolls it
+# back. One Render can't create blocks only if something in $SCHEMAS uses it
+# (extension_users); Load schema skips the others.
+exts="$(heroku_extensions)"
+if [ -z "$exts" ]; then
+  info "Heroku has no extensions besides plpgsql"
+elif ! trial="$(create_extensions ROLLBACK <<<"$exts" 2>&1)"; then
+  blocker "trying Heroku's extensions on Render failed: $(printf '%s\n' "$trial" | grep -vE "^(ok|fail)$(printf '\t')" | head -n1)"
+else
+  created=""
+  while IFS=$'\t' read -r ext ext_schema ext_version; do
+    [ -n "$ext" ] || continue
+    res="$(extension_result "$ext" <<<"$trial")"
+    if [ "$res" != ok ]; then
+      why="$(extension_why "$ext" "$res")"
+      case "$why" in
+        "isn't available"*) fix=". Stop using it on Heroku, or replace it with one Render offers" ;;
+        *) fix="" ;;
+      esac
+      users="$(extension_users "$ext")"
+      if [ -n "$users" ]; then
+        blocker "extension $ext $why, and $SCHEMAS use it: $users$fix"
+      else
+        warning "extension $ext $why. Nothing in $SCHEMAS depends on it, so Load schema skips it; check that the app's queries and functions don't call it"
+      fi
+      continue
     fi
-  fi
-  if [ "$ext_schema" = heroku_ext ]; then
-    warning "extension $ext lives in Heroku's heroku_ext schema; schema.sh will create heroku_ext on Render so references keep working"
-  fi
-done <<EOF
-$(psql_src -c "SELECT e.extname, n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname <> 'plpgsql' ORDER BY 1")
-EOF
+    created="${created:+$created, }$ext"
+    # Render's version: the one installed already, or the one Load schema installs.
+    IFS=$'\t' read -r r_default r_schema r_version <<<"$(psql_dst -c "
+      SELECT a.default_version, coalesce(n.nspname, ''), coalesce(e.extversion, '')
+      FROM pg_available_extensions a
+      LEFT JOIN pg_extension e ON e.extname = a.name
+      LEFT JOIN pg_namespace n ON n.oid = e.extnamespace
+      WHERE a.name = $(lit "$ext")" </dev/null)"
+    if [ -n "$r_version" ] && [ "$r_schema" != "$ext_schema" ]; then
+      warning "extension $ext is already installed on Render in schema $r_schema, but Heroku has it in $ext_schema, and the schema dump names it there. To move it, run this on Render: \`CREATE SCHEMA IF NOT EXISTS $(ident "$ext_schema"); ALTER EXTENSION $(ident "$ext") SET SCHEMA $(ident "$ext_schema");\`"
+    fi
+    if version_older "${r_version:-$r_default}" "$ext_version"; then
+      warning "extension $ext is $ext_version on Heroku, but Render $([ -n "$r_version" ] && echo has || echo installs) ${r_version:-$r_default}; anything $ext added after that won't be there"
+    fi
+    if [ "$ext_schema" = heroku_ext ]; then
+      warning "extension $ext lives in Heroku's heroku_ext schema; schema.sh will create heroku_ext on Render so references keep working"
+    fi
+  done <<<"$exts"
+  [ -z "$created" ] || info "Load schema installs these extensions on Render: $created"
+fi
 
 # ---------------------------------------------------- collation / encoding
 src_loc="$(psql_src -c "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname = current_database()")"

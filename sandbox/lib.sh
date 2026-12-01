@@ -638,13 +638,156 @@ lit() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
 # SQL identifier: ident 'My Table' -> "My Table"
 ident() { printf '"%s"' "$(printf '%s' "$1" | sed 's/"/""/g')"; }
 
+# -------------------------------------------------------------- extensions --
+#
+# Preflight and Load schema share these: Load schema creates every extension
+# Heroku has on Render, and preflight runs the same transaction and rolls it
+# back. An extension Render can't create blocks the migration only if
+# something in $SCHEMAS uses it; otherwise Load schema skips it with a
+# warning.
+
 # CREATE statements for one extension, keeping its schema so qualified
 # references (e.g. heroku_ext.gen_random_uuid()) still resolve on Render.
-extension_sql() {
-  local ext="$1" schema="$2"
+# SEP ends the CREATE SCHEMA: '\; ' makes psql send both as one query.
+extension_sql() { # EXT SCHEMA [SEP]
+  local ext="$1" schema="$2" sep="${3:-;$'\n'}"
   case "$schema" in
     pg_catalog|'') printf 'CREATE EXTENSION IF NOT EXISTS %s;\n' "$(ident "$ext")" ;;
-    *) printf 'CREATE SCHEMA IF NOT EXISTS %s;\nCREATE EXTENSION IF NOT EXISTS %s WITH SCHEMA %s;\n' \
-         "$(ident "$schema")" "$(ident "$ext")" "$(ident "$schema")" ;;
+    *) printf 'CREATE SCHEMA IF NOT EXISTS %s%sCREATE EXTENSION IF NOT EXISTS %s WITH SCHEMA %s;\n' \
+         "$(ident "$schema")" "$sep" "$(ident "$ext")" "$(ident "$schema")" ;;
   esac
+}
+
+# version_older A B: version A sorts before version B (1.5 < 1.10 < 2.0).
+version_older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]; }
+
+# Heroku's extensions as "name<TAB>schema<TAB>version" lines, each after the
+# extensions it requires (pgrouting and address_standardizer need postgis,
+# which sorts after them). plpgsql is left out: every database has it.
+heroku_extensions() {
+  psql_src -c "
+    WITH RECURSIVE req (oid, depth) AS (
+      SELECT oid, 0 FROM pg_catalog.pg_extension
+      UNION ALL
+      SELECT d.refobjid, r.depth + 1 FROM req r
+      JOIN pg_catalog.pg_depend d
+        ON d.classid = 'pg_catalog.pg_extension'::regclass AND d.objid = r.oid
+       AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'n')
+    SELECT e.extname, n.nspname, e.extversion
+    FROM pg_catalog.pg_extension e
+    JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+    JOIN (SELECT oid, max(depth) AS depth FROM req GROUP BY oid) r ON r.oid = e.oid
+    WHERE e.extname <> 'plpgsql'
+    ORDER BY r.depth DESC, e.extname"
+}
+
+# What in $SCHEMAS on Heroku uses extension EXT, as "column x of table
+# public.t, view public.v and 3 more", or nothing. Counts what Load schema
+# and Build indexes would fail on without it: column and domain types (and
+# arrays of them), defaults, constraints, indexes, views, triggers, function
+# signatures. Function bodies that call it aren't tracked, so they don't count.
+extension_users() { # EXT
+  psql_src -c 'SET search_path = pg_catalog' -c "
+    WITH members AS (
+      SELECT m.classid, m.objid FROM pg_catalog.pg_depend m
+      JOIN pg_catalog.pg_extension e ON e.oid = m.refobjid
+      WHERE m.refclassid = 'pg_catalog.pg_extension'::regclass AND m.deptype = 'e'
+        AND e.extname = $(lit "$1")
+      UNION  -- the array types that come with its types
+      SELECT 'pg_catalog.pg_type'::regclass, t.oid FROM pg_catalog.pg_type t
+      JOIN pg_catalog.pg_depend m ON m.classid = 'pg_catalog.pg_type'::regclass
+       AND m.objid = t.typelem AND m.deptype = 'e'
+      JOIN pg_catalog.pg_extension e ON e.oid = m.refobjid
+      WHERE m.refclassid = 'pg_catalog.pg_extension'::regclass AND e.extname = $(lit "$1")
+    ), users AS (
+      SELECT DISTINCT d.classid, d.objid, d.objsubid,
+        CASE d.classid
+          WHEN 'pg_class'::regclass THEN (SELECT relnamespace FROM pg_class WHERE oid = d.objid)
+          WHEN 'pg_type'::regclass THEN (SELECT typnamespace FROM pg_type WHERE oid = d.objid)
+          WHEN 'pg_proc'::regclass THEN (SELECT pronamespace FROM pg_proc WHERE oid = d.objid)
+          WHEN 'pg_constraint'::regclass THEN (SELECT connamespace FROM pg_constraint WHERE oid = d.objid)
+          WHEN 'pg_attrdef'::regclass THEN (SELECT c.relnamespace FROM pg_attrdef a JOIN pg_class c ON c.oid = a.adrelid WHERE a.oid = d.objid)
+          WHEN 'pg_rewrite'::regclass THEN (SELECT c.relnamespace FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class WHERE r.oid = d.objid)
+          WHEN 'pg_trigger'::regclass THEN (SELECT c.relnamespace FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE t.oid = d.objid)
+          WHEN 'pg_policy'::regclass THEN (SELECT c.relnamespace FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid WHERE p.oid = d.objid)
+          WHEN 'pg_operator'::regclass THEN (SELECT oprnamespace FROM pg_operator WHERE oid = d.objid)
+          WHEN 'pg_opclass'::regclass THEN (SELECT opcnamespace FROM pg_opclass WHERE oid = d.objid)
+          WHEN 'pg_opfamily'::regclass THEN (SELECT opfnamespace FROM pg_opfamily WHERE oid = d.objid)
+          WHEN 'pg_collation'::regclass THEN (SELECT collnamespace FROM pg_collation WHERE oid = d.objid)
+          WHEN 'pg_statistic_ext'::regclass THEN (SELECT stxnamespace FROM pg_statistic_ext WHERE oid = d.objid)
+          WHEN 'pg_ts_config'::regclass THEN (SELECT cfgnamespace FROM pg_ts_config WHERE oid = d.objid)
+          WHEN 'pg_ts_dict'::regclass THEN (SELECT dictnamespace FROM pg_ts_dict WHERE oid = d.objid)
+        END AS nsp
+      FROM pg_depend d JOIN members m ON m.classid = d.refclassid AND m.objid = d.refobjid
+      WHERE d.deptype IN ('n', 'a')
+        -- Not part of an extension, nor of something that is (the checks of
+        -- earthdistance's own earth domain use cube).
+        AND NOT EXISTS (SELECT 1 FROM pg_depend x
+                        WHERE x.classid = d.classid AND x.objid = d.objid AND x.deptype = 'e')
+        AND NOT EXISTS (SELECT 1 FROM pg_depend o JOIN pg_depend x
+                          ON x.classid = o.refclassid AND x.objid = o.refobjid AND x.deptype = 'e'
+                        WHERE o.classid = d.classid AND o.objid = d.objid AND o.deptype IN ('a', 'i'))
+    )
+    SELECT DISTINCT CASE WHEN u.classid = 'pg_rewrite'::regclass  -- a view, not its _RETURN rule
+      THEN pg_describe_object('pg_class'::regclass, (SELECT ev_class FROM pg_rewrite WHERE oid = u.objid), 0)
+      ELSE pg_describe_object(u.classid, u.objid, u.objsubid) END
+    FROM users u JOIN pg_namespace n ON n.oid = u.nsp
+    WHERE n.nspname = ANY ($(schemas_sql))
+    ORDER BY 1" </dev/null |
+    awk 'NR <= 5 { printf "%s%s", (NR > 1 ? ", " : ""), $0 } END { if (NR > 5) printf " and %d more", NR - 5 }'
+}
+
+# Creates extensions on Render ([render]) in one transaction, each in its own
+# savepoint so one that fails doesn't stop the others, and ends it with END:
+# ROLLBACK for preflight's trial, COMMIT for Load schema. Reads
+# "name<TAB>schema" lines in creation order (heroku_extensions). Prints
+# "ok<TAB>name" or "fail<TAB>name<TAB>error" for each; fails, with psql's
+# output on stderr, only if psql does (a lost connection).
+create_extensions() { # COMMIT|ROLLBACK
+  local end="$1" ext schema e out rc=0 tab=$'\t'
+  out="$(
+    {
+      printf '\\set ON_ERROR_STOP off\nBEGIN;\n'
+      while IFS=$'\t' read -r ext schema _; do
+        [ -n "$ext" ] || continue
+        e="$(lit "$ext")"
+        cat <<SQL
+SAVEPOINT pgm_extension;
+$(extension_sql "$ext" "$schema" '\; ')
+\\if :ERROR
+ROLLBACK TO SAVEPOINT pgm_extension;
+SELECT 'fail', $e, pg_catalog.replace(:'LAST_ERROR_MESSAGE', E'\\n', ' ');
+\\else
+RELEASE SAVEPOINT pgm_extension;
+SELECT 'ok', $e;
+\\endif
+SQL
+      done
+      printf '\\set ON_ERROR_STOP on\n%s;\n' "$end"
+    } | psql_dst -f - 2>&1
+  )" || rc=$?
+  printf '%s\n' "$out" | grep -E "^(ok|fail)$tab" || true
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$out" | grep -vE "^(ok|fail)$tab" | redact >&2
+    return "$rc"
+  fi
+}
+
+# The result create_extensions printed for EXT: "ok", "fail<TAB>error", or
+# nothing. Reads create_extensions' output.
+extension_result() { # EXT
+  awk -F'\t' -v e="$1" '
+    $2 == e && $1 == "ok"   { print "ok"; exit }
+    $2 == e && $1 == "fail" { m = $0; sub(/^fail\t[^\t]*\t/, "", m); print "fail\t" m; exit }'
+}
+
+# Why Render couldn't create EXT, given its extension_result: "isn't
+# available on Render", or "can't be created on Render (error)". Postgres 14
+# words a missing extension as a missing control file, so this asks Render.
+extension_why() { # EXT RESULT
+  if [ "$(psql_dst -c "SELECT 1 FROM pg_available_extensions WHERE name = $(lit "$1")" </dev/null)" = 1 ]; then
+    printf "can't be created on Render (%s)" "${2#fail$'\t'}"
+  else
+    printf "isn't available on Render"
+  fi
 }
