@@ -139,7 +139,8 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
         log.info("authentication: %s", authenticator.s.describe())
     store = store or Store(cfg.database_url)
     if ops is None:
-        ops = SdkOps(cfg.render_api_key, cfg.render_workspace_id) if not cfg.missing_for("render") else Unconfigured()
+        ops = (SdkOps(cfg.render_api_key, cfg.render_workspace_id, cfg.render_service_id)
+               if not cfg.missing_for("render") else Unconfigured())
     box = SecretBox(cfg.secret_key) if cfg.secret_key else None
     engine = Engine(cfg, store, ops, box)
     worker = Worker(cfg, store, ops, engine)

@@ -20,7 +20,8 @@ Everything runs on Render; nothing runs on your laptop:
 ## Deploy
 
 1. Create the Blueprint from this repo (`render.yaml`): a Python web service
-   and a small Postgres for the app's own state. The service has Render's
+   and a small Postgres for the app's own state, both in the **Production**
+   environment of the **Render PG Migrate** project. The service has Render's
    authentication enabled (`authentication: enabled: true`). That signs users
    in and forwards their access token, which the app verifies on every
    request (see Access below).
@@ -60,6 +61,14 @@ Everything runs on Render; nothing runs on your laptop:
    | Migration group | `pg-migration` | `SANDBOX_GROUP` | One sandbox per migration, and the imported image they start from |
    | Build group | `pg-migration-build` | `BUILD_SANDBOX_GROUP` | The image-build sandbox and the brokered GitHub credential |
 
+   - **Both groups go in the app's project environment.** A Blueprint can't
+     declare sandboxes, so the app puts the groups in the environment its own
+     service is in (Production of Render PG Migrate): it creates a missing
+     group there, and moves an existing group there the first time it uses it
+     after a deploy. Their sandboxes follow their group. The app skips this
+     when its service isn't in a project or is in a different workspace from
+     `RENDER_WORKSPACE_ID`. If a move fails, the app logs a warning and uses
+     the group where it is.
    - **To use groups you already have,** set those variables to the groups'
      names, not their `sbg-...` IDs. **Image & settings > Configuration** shows
      which groups the app is using.
@@ -310,7 +319,7 @@ signed-in browser, so these checks stop cross-site request forgery.
 | `image/` | Dockerfile for the migration image, the pinned PGDG key, `bucardorc` |
 | `sandbox/` | Scripts baked into `/opt/migrate` in the image |
 | `builder/` | `build_image.sh`, run in the build sandbox |
-| `render.yaml` | Blueprint: web service + Postgres |
+| `render.yaml` | Blueprint: web service + Postgres in the Render PG Migrate project's Production environment |
 | `test/` | Docker Compose harness and shell tests |
 
 ## Testing

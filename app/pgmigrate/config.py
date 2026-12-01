@@ -126,6 +126,9 @@ class Config:
     # Render API (sandboxes, images, credential brokering).
     render_api_key: str = ""
     render_workspace_id: str = ""
+    # This app's service, which Render sets. The sandbox groups go in its
+    # project environment (SdkOps.environment_id).
+    render_service_id: str = ""
     # The web app's own state.
     database_url: str = ""
     # Every request must carry a valid token from this identity provider
@@ -174,6 +177,7 @@ class Config:
         return cls(
             render_api_key=_env("RENDER_API_KEY"),
             render_workspace_id=_env("RENDER_WORKSPACE_ID"),
+            render_service_id=_env("RENDER_SERVICE_ID"),
             database_url=_env("DATABASE_URL"),
             on_render=_env("RENDER") == "true",
             auth=settings_from_env(_env),

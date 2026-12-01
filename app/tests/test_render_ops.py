@@ -213,3 +213,93 @@ async def test_find_sandbox_includes_suspended_ones_and_wake_runs_a_command():
     assert {"suspending", "suspended", "resuming", "running", "creating"} <= set(seen["status"])
     await ops.wake("sbx-1")
     assert seen["exec"] == ("sbx-1", "true")
+
+
+# ------------------------------------------------- project environment
+class FakeGroups:
+    """The sandbox-group half of SDK's SandboxClient, recording what it's asked."""
+
+    def __init__(self, groups=(), move_error=None):
+        self.groups = [type("G", (), g)() for g in groups]
+        self.created, self.moved = [], []
+        self.move_error = move_error
+        self.client = object()
+
+    async def list_groups(self, cursor=None, limit=None):
+        return type("P", (), {"groups": self.groups, "next_cursor": None})()
+
+    async def create_group(self, name, *, environment_id=None):
+        self.created.append((name, environment_id))
+        return type("G", (), {"id": f"sbg-{name}", "name": name, "environment_id": environment_id})()
+
+    async def set_group_environment(self, group_id, environment_id):
+        if self.move_error:
+            raise self.move_error
+        self.moved.append((group_id, environment_id))
+
+
+def ops_in(monkeypatch, *, service_id="srv-app", status=200, owner="tea-test", env="evm-prod", groups=(),
+           move_error=None):
+    """SdkOps whose service lookup answers with this owner and environment."""
+    from render.public_api.api.services import retrieve_service
+    from render.public_api.types import UNSET
+
+    lookups = []
+
+    async def asyncio_detailed(service_id, *, client):
+        lookups.append(service_id)
+        svc = type("S", (), {"owner_id": owner, "environment_id": UNSET if env is None else env})()
+        return type("R", (), {"status_code": status, "parsed": svc if status == 200 else None})()
+    monkeypatch.setattr(retrieve_service, "asyncio_detailed", asyncio_detailed)
+    ops = SdkOps.__new__(SdkOps)
+    ops.workspace_id, ops.service_id = "tea-test", service_id
+    ops._groups, ops._environment_id, ops._environment_known = {}, None, False
+    ops.sb = FakeGroups(groups, move_error)
+    ops.lookups = lookups
+    return ops
+
+
+async def test_a_new_group_is_created_in_the_services_environment(monkeypatch):
+    ops = ops_in(monkeypatch)
+    assert await ops.ensure_group("pg-migration") == "sbg-pg-migration"
+    assert await ops.ensure_group("pg-migration-build") == "sbg-pg-migration-build"
+    assert ops.sb.created == [("pg-migration", "evm-prod"), ("pg-migration-build", "evm-prod")]
+    assert ops.lookups == ["srv-app"]  # looked up once
+
+
+async def test_an_existing_group_elsewhere_is_moved_to_the_services_environment(monkeypatch):
+    ops = ops_in(monkeypatch, groups=[
+        {"id": "sbg-1", "name": "pg-migration", "environment_id": None},
+        {"id": "sbg-2", "name": "pg-migration-build", "environment_id": "evm-prod"},
+    ])
+    assert await ops.ensure_group("pg-migration") == "sbg-1"
+    assert await ops.ensure_group("pg-migration-build") == "sbg-2"
+    assert ops.sb.moved == [("sbg-1", "evm-prod")] and ops.sb.created == []
+
+
+async def test_a_group_that_cant_be_moved_is_still_used(monkeypatch, caplog):
+    from render.client.errors import ClientError
+    ops = ops_in(monkeypatch, groups=[{"id": "sbg-1", "name": "pg-migration", "environment_id": "evm-other"}],
+                 move_error=ClientError("forbidden", status_code=403))
+    assert await ops.ensure_group("pg-migration") == "sbg-1"
+    assert "couldn't move sandbox group pg-migration" in caplog.text
+
+
+@pytest.mark.parametrize("case, lookups", [
+    ({"service_id": ""}, []),                          # not on Render: nothing to look up
+    ({"env": None}, ["srv-app"]),                      # the service isn't in a project
+    ({"owner": "tea-other"}, ["srv-app"]),             # sandboxes live in another workspace than the app
+    ({"status": 404}, ["srv-app", "srv-app"]),         # the key can't see the service; asks again next group
+])
+async def test_groups_stay_out_of_a_project_without_the_services_environment(monkeypatch, case, lookups):
+    ops = ops_in(monkeypatch, groups=[{"id": "sbg-1", "name": "pg-migration", "environment_id": None}], **case)
+    assert await ops.ensure_group("pg-migration") == "sbg-1"
+    await ops.ensure_group("pg-migration-build")
+    assert ops.sb.moved == [] and ops.sb.created == [("pg-migration-build", None)]
+    assert ops.lookups == lookups
+
+
+def test_config_reads_the_service_id_render_sets(monkeypatch):
+    from pgmigrate.config import Config
+    monkeypatch.setenv("RENDER_SERVICE_ID", "srv-abc")
+    assert Config.from_env().render_service_id == "srv-abc"
