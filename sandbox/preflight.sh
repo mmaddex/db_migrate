@@ -210,6 +210,9 @@ if render_superuser_in_use; then
   fi
 elif err="$(psql_app -c "$replica_sql" 2>&1 >/dev/null)"; then
   info "Render role $app_role can set session_replication_role = replica"
+elif [ -z "${RENDER_SUPERUSER_URL:-}" ] && has_state render.superuser_removed; then
+  # Remove Render superuser (remove_superuser.sh) dropped it: this migration is done.
+  blocker "the Render role $app_role cannot SET session_replication_role = replica ($(first_line "$err")), and Remove Render superuser already dropped $MIGRATION_SUPER_USER, so preflight won't create it again. To migrate again, create a new migration"
 elif render_superuser_configured; then
   render_superuser_setup "$(first_line "$err")"
 else

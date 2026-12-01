@@ -167,6 +167,9 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      - To use a superuser that already exists, put its URL in the Render
        superuser URL instead; preflight then uses it rather than creating
        one.
+     - After the migration, **Remove Render superuser** drops
+       `migration_super_user` again (see step 6). One given as the Render
+       superuser URL isn't pg-migrate's, so it stays.
 2. **Schema** loads the Heroku schema into Render *without* its
    `CREATE INDEX` statements. Constraints stay, and so do the unique indexes
    that foreign keys or Bucardo's keys depend on.
@@ -185,7 +188,15 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      the Render database URL, so the app can use it;
    - stops Bucardo.
 6. **Clean up Heroku** drops the `bucardo` schema and its triggers.
-   **Tear down** saves the artifacts and terminates the sandbox.
+   **Remove Render superuser**, when the steps logged in as
+   `migration_super_user`, drops it from Render. A role can't drop itself,
+   and Render's default user can't drop a superuser, so it takes two
+   sessions. First `migration_super_user`, in one transaction, gives
+   anything it still owns to the user in the Render database URL, drops its
+   other privileges and gives up its own superuser attribute. Then that
+   user, which created it, drops the role. **Tear down** saves the artifacts
+   and terminates the sandbox, and refuses while `migration_super_user` is
+   still a superuser.
 
 Every step is a job. Scripts run detached inside the sandbox (`job.sh`);
 the app tails their logs and checkpoints progress in Postgres. A deploy or

@@ -173,7 +173,8 @@ for f in "$JOB_DIR"/*.cmd; do
 done
 
 markers='{}'
-for m in keys.added schema.done sync.started indexes.running indexes.done cutover.started cutover.done cleanup_source.done keys.dropped bucardo.stopped_intentionally; do
+for m in keys.added schema.done sync.started indexes.running indexes.done cutover.started cutover.done cleanup_source.done keys.dropped \
+         render.superuser render.superuser_removed bucardo.stopped_intentionally; do
   if has_state "$m"; then
     markers="$(jq -c --arg k "$m" --arg v "$(state_time "$m")" '. + {($k): $v}' <<<"$markers")"
   fi

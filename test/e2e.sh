@@ -18,7 +18,8 @@
 # Bucardo can use) -> keys.sh add -> preflight passes -> schema -> start_sync
 # -> copy -> reset_target -> start_sync again -> copy -> build_indexes
 # (detached job) -> watchdog restart test -> writes during replication ->
-# cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify.
+# cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
+# remove_superuser (drops migration_super_user with E2E_SUPERUSER=yes).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -403,6 +404,31 @@ src -c "INSERT INTO public.audit_log (message) VALUES ('after drop')" || fail "i
 app_dst -c "UPDATE public.orders SET status = 'paid' WHERE id = (SELECT min(id) FROM public.orders)" || fail "trigger insert on Render failed after the drop"
 [ "$(app_dst -c "SELECT count(*) FROM public.customer_tags")" -gt 0 ] || fail "customer_tags lost"
 pass "columns, sequences and indexes gone on both sides; writes still work"
+
+if [ "$E2E_SUPERUSER" = yes ]; then
+  step "remove_superuser.sh drops migration_super_user from Render"
+  set +e; mig /opt/migrate/remove_superuser.sh --verify-only >/dev/null 2>&1; rc=$?; set -e
+  [ $rc -eq 3 ] || fail "verify-only should report migration_super_user as a superuser (exit 3), got $rc"
+  mig /opt/migrate/remove_superuser.sh --confirm 2>&1 | tee "${TMPDIR:-/tmp}/pgm-super.txt"
+  grep -qF 'removed migration_super_user from Render' "${TMPDIR:-/tmp}/pgm-super.txt" || fail "remove_superuser.sh did not finish"
+  [ "$(admin_dst -c "$super_role_q")" = none ] || fail "migration_super_user is still on the target"
+  owners="$(admin_dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname IN ('public','billing')")"
+  [ "$owners" = migrator ] || fail "tables belong to $owners after removing the superuser, not migrator"
+  app_dst -c "UPDATE public.orders SET status = 'shipped' WHERE id = (SELECT min(id) FROM public.orders)" \
+    || fail "writes on Render failed after removing the superuser"
+  mig /opt/migrate/remove_superuser.sh --verify-only >/dev/null || fail "verify-only should pass after the removal"
+  mig /opt/migrate/remove_superuser.sh --confirm 2>&1 | grep -q 'nothing to remove' || fail "remove_superuser.sh is not idempotent"
+  set +e; out="$(mig /opt/migrate/preflight.sh 2>&1)"; set -e
+  grep -q "Remove Render superuser already dropped migration_super_user, so preflight won't create it again" <<<"$out" \
+    || { echo "$out"; fail "preflight should refuse to create migration_super_user again"; }
+  [ "$(admin_dst -c "$super_role_q")" = none ] || fail "preflight created migration_super_user again"
+  pass "dropped; tables stay with migrator; preflight won't recreate it"
+else
+  step "remove_superuser.sh finds nothing to remove"
+  mig /opt/migrate/remove_superuser.sh --confirm 2>&1 | grep -q 'no migration_super_user on Render: nothing to remove' \
+    || fail "remove_superuser.sh should find no migration_super_user"
+  pass "nothing to remove"
+fi
 
 step "nothing the operator downloads contains a secret"
 if mig grep -rIl -e 'migrator-pass' -e 'super-pass' -e 'app:pass' -e 'app%3Apass' /var/lib/migrate; then

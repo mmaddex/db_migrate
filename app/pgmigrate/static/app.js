@@ -525,6 +525,23 @@ function keysSteps(v, running, cleanupDone) {
   return out;
 }
 
+// Remove Render superuser: shown when the steps logged in as
+// migration_super_user, the superuser preflight created. One given as the
+// Render superuser URL isn't pg-migrate's to drop.
+function superuserStep(v, running, cleanupDone) {
+  const mk = markers(v);
+  if ((v.target && v.target.superuser) || !(mk['render.superuser'] || mk['render.superuser_removed'])) return null;
+  const done = !!mk['render.superuser_removed'];
+  const ready = cleanupDone || !mk['sync.started'];
+  return { key: 'remove_superuser', title: 'Remove Render superuser', done, danger: true,
+    desc: done
+      ? '<span class="mono">migration_super_user</span> was dropped from Render. Anything that still uses Render logs in as the user in the Render database URL.'
+      : `Drops <span class="mono">migration_super_user</span>, the superuser the steps logged in as. It gives anything it still
+        owns to the user in the Render database URL, then gives up its superuser attribute, and that user drops it.
+        ${ready ? 'Run it before Tear down: afterwards only Render support can drop it.' : '<br>Available after Clean up Heroku.'}`,
+    enabled: running && !done && ready };
+}
+
 function stepModel(v) {
   const s = remote(v);
   const mk = markers(v);
@@ -535,6 +552,7 @@ function stepModel(v) {
   // Only Start sync puts Bucardo objects on Heroku; without it there's nothing to clean up.
   const forceTeardown = !cleanupDone && v.sync_started === false;
   const keys = keysSteps(v, running, cleanupDone);
+  const superuser = superuserStep(v, running, cleanupDone);
   // Blocked only by tables without a key: the Replication keys step is next.
   const pf = v.preflight;
   const keysOnly = !!(pf && !pf.passed && pf.blockers.length && keys.add && !keys.add.done
@@ -566,11 +584,14 @@ function stepModel(v) {
     { key: 'cleanup_source', title: 'Clean up Heroku', done: cleanupDone, danger: true,
       desc: 'Drops the bucardo schema and its triggers on Heroku (and Render).', enabled: running && !!mk['cutover.done'] && !cleanupDone },
     keys.drop,
+    superuser,
     { key: 'teardown', title: 'Tear down', done: !!v.torn_down && !restartable(v), danger: true, force: forceTeardown,
       desc: forceTeardown
         ? 'No sync was started, so Bucardo has nothing on Heroku to clean up. Fetches artifacts one last time and terminates the sandbox.'
         : 'Fetches artifacts one last time and terminates the sandbox.',
-      enabled: !!v.sandbox_id && !v.torn_down && (cleanupDone || forceTeardown) },
+      // A forced teardown is for sandboxes that may not reach the databases: the
+      // server still refuses it if it finds migration_super_user is a superuser.
+      enabled: !!v.sandbox_id && !v.torn_down && (cleanupDone || forceTeardown) && (!superuser || superuser.done || forceTeardown) },
   ].filter(Boolean);
 }
 
@@ -940,7 +961,10 @@ const CONFIRM = {
   },
   cleanup_source: { title: 'Clean up Heroku', body: '<p>Drops the <code>bucardo</code> schema on Heroku, which removes Bucardo\'s triggers from every table, and on Render if present. Run after cutover.</p>' },
   reset_target: { title: 'Reset the Render target', body: '<p>Stops Bucardo, <strong>truncates every migrated table on Render</strong>, drops the indexes built so far, and clears Bucardo\'s local configuration. Use it to rerun the copy.</p>' },
-  teardown: { title: 'Tear down the sandbox', body: '<p>Saves the artifacts one last time (downloadable here), then terminates the sandbox. Refused unless cleanup of Heroku has succeeded, or no sync was ever started.</p>' },
+  remove_superuser: { title: 'Remove the Render superuser', body: `<p>Drops <code>migration_super_user</code> from Render. First, as itself
+    and in one transaction, it gives anything it still owns to the user in the Render database URL, drops its other privileges and gives up
+    its superuser attribute. Then that user, which created it, drops the role. It checks first that the drop can go through: if a check fails, nothing changes.</p>` },
+  teardown: { title: 'Tear down the sandbox', body: '<p>Saves the artifacts one last time (downloadable here), then terminates the sandbox. Refused unless cleanup of Heroku has succeeded, or no sync was ever started, and while <code>migration_super_user</code> is still a superuser on Render.</p>' },
   teardown_force: { title: 'Tear down the sandbox', body: '<p>No sync was ever started on this migration, so Bucardo has created nothing on Heroku and there is nothing to clean up there. This skips the Heroku cleanup check, saves the artifacts if the sandbox is running, then terminates it. You can create a new sandbox afterwards, for example after changing connection settings.</p>' },
 };
 

@@ -179,12 +179,36 @@ migration. Each migration gets its own sandbox.
    Bucardo's triggers on Heroku use the column: drop it first and every write
    to the table fails. Do this before Tear down, or run the SQL yourself
    afterwards.
-3. **Tear down** saves a final copy of the artifacts and terminates the
+3. **Remove Render superuser**, if the steps logged in as
+   `migration_super_user` (preflight created it because Render's default
+   user can't disable triggers). It drops the role from Render, so no
+   superuser outlives the migration. A role can't drop itself, and Render's
+   default user can't drop a superuser, so the step takes two sessions:
+   - As `migration_super_user`, in one transaction: `REASSIGN OWNED` gives
+     anything it still owns to the user in the Render database URL (cutover
+     already did, so this is usually nothing), `DROP OWNED` drops its other
+     privileges, and `ALTER ROLE ... NOSUPERUSER` gives up its superuser
+     attribute.
+   - As the user in the Render database URL, which created it: `DROP ROLE`.
+
+   Before it changes anything, the step checks that this user can drop the
+   role (on Postgres 16 and later that takes `ADMIN OPTION` on it, which its
+   creator has), that the role has nothing in other databases on the
+   server, and that no session is logged in as it. If a check fails, the
+   step stops with the SQL to ask Render support to run instead. Then run
+   the step again: it finds the role gone and records that. Afterwards
+   every script that still uses Render logs in as the Render database URL's
+   user, which owns everything the migration created, and preflight won't
+   create `migration_super_user` again. A superuser given as the Render
+   superuser URL isn't pg-migrate's, so the step doesn't appear for it.
+4. **Tear down** saves a final copy of the artifacts and terminates the
    sandbox. It refuses until the cleanup has succeeded, unless no sync was
    ever started: only **Start sync** puts anything of Bucardo's on Heroku. A
    sandbox that never got that far, for example one that couldn't reach the
-   databases, can be torn down without the cleanup check.
-4. Keep the Heroku database until you are confident in the new one.
+   databases, can be torn down without the cleanup check. It also refuses
+   while `migration_super_user` is still a superuser on Render: once the
+   sandbox is gone, only Render support can drop it.
+5. Keep the Heroku database until you are confident in the new one.
 
 ## More actions
 

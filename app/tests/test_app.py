@@ -604,6 +604,57 @@ async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
         assert "no sync was ever started" in log
 
 
+async def test_remove_superuser_runs_its_script_once_confirmed(database_url):
+    ops = FakeOps()
+    ops.exec_handler = remote_script_handler(
+        {"remove_superuser.sh": ("removed migration_super_user from Render\n", 0)})
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        await _new_sandbox(app, ops)
+        assert (await c.post("/api/migrations/acme/actions/remove_superuser", json={})).status_code == 400
+        await c.post("/api/migrations/acme/actions/remove_superuser", json={"confirm": "acme"})
+        job = await wait_job(c, "acme", "remove_superuser")
+        assert job["state"] == "succeeded" and job["label"] == "Remove Render superuser"
+        assert any(x[0] == "exec" and x[2] == "/opt/migrate/job.sh start remove_superuser.sh --confirm" for x in ops.calls)
+        log = (await c.get(f"/api/migrations/acme/jobs/{job['id']}/log")).json()["text"]
+        assert "removed migration_super_user from Render" in log
+
+
+async def test_teardown_waits_for_the_render_superuser_removal(database_url):
+    """Teardown refuses while migration_super_user is still a superuser on
+    Render (remove_superuser.sh --verify-only exits 3), and while it can't
+    check, unless forced: a forced teardown is for sandboxes that may not
+    reach the databases."""
+    ops = FakeOps()
+    verify = {"rc": 3}
+
+    def handler(sid, cmd):
+        if "remove_superuser.sh --verify-only" in cmd:
+            out = {3: "migration_super_user is still a superuser on Render\n"}.get(verify["rc"], "")
+            return ExecResult(verify["rc"], out, "cannot connect\n" if verify["rc"] not in (0, 3) else "")
+        return ExecResult(0, "clean\n", "")
+    ops.exec_handler = handler
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        sid = await _new_sandbox(app, ops)
+
+        async def teardown(**body):
+            await c.post("/api/migrations/acme/actions/teardown", json={"confirm": "acme", **body})
+            job = await wait_job(c, "acme", "teardown")
+            return job, (await c.get(f"/api/migrations/acme/jobs/{job['id']}/log")).json()["text"]
+
+        job, log = await teardown()
+        assert job["state"] == "failed" and "run Remove Render superuser first" in log
+        assert "still a superuser on Render" in log and ops.sandboxes[sid]["status"] == "running"
+        verify["rc"] = 1
+        job, log = await teardown()
+        assert job["state"] == "failed" and "can't check for migration_super_user" in log
+        assert ops.sandboxes[sid]["status"] == "running"
+        job, log = await teardown(force=True)
+        assert job["state"] == "succeeded" and "WARN couldn't check for migration_super_user" in log
+        assert ops.sandboxes[sid]["status"] == "terminated"
+
+
 async def test_new_sandbox_after_a_teardown_before_any_sync(database_url):
     """Preflight can ask for a settings change (the Render superuser URL), and
     settings are locked while a sandbox exists: tear down, edit, create again."""

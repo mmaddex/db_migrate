@@ -77,6 +77,9 @@ ACTIONS: list[Action] = [
     Action("cutover", "Cut over", "remote", "cutover.sh", ("--confirm",), destructive=True),
     Action("cleanup_source", "Clean up Heroku", "remote", "cleanup_source.sh", ("--confirm",), destructive=True),
     Action("drop_keys", "Remove replication keys", "remote", "keys.sh", ("drop", "--confirm"), destructive=True),
+    # Drops migration_super_user from Render once the migration is done with it.
+    Action("remove_superuser", "Remove Render superuser", "remote", "remove_superuser.sh", ("--confirm",),
+           destructive=True),
     Action("reset_target", "Reset Render target", "remote", "reset_target.sh", ("--confirm",), destructive=True),
     Action("teardown", "Tear down sandbox", "teardown", destructive=True),
 ]
@@ -87,6 +90,7 @@ ARTIFACT_LIMIT = 200 * 1024 * 1024
 # keys.sh's plan: which tables need a replication key, and the SQL that adds
 # or removes them. Written by preflight, and again after Add or Remove.
 KEYS_PLAN = "/var/lib/migrate/artifacts/keys/plan.json"
+SUPERUSER_CHECK = "/opt/migrate/remove_superuser.sh"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -491,6 +495,22 @@ class Engine:
                 raise JobFailed("Bucardo objects remain on Heroku: run Clean up Heroku first")
         else:
             raise JobFailed("can't verify the cleanup: the sandbox isn't running")
+        if running:
+            # Only this sandbox can log in as migration_super_user (its password
+            # lives with the migration), so remove it first. Images from before
+            # the step have no script: say so and go on.
+            r = await self.ops.exec(sid, f"if [ -x {SUPERUSER_CHECK} ]; then {SUPERUSER_CHECK} --verify-only; "
+                                         "else echo 'this image has no Remove Render superuser step'; fi", timeout=120)
+            await self.say(ctx, r.stdout + r.stderr)
+            if r.exit_code == 3:
+                raise JobFailed("migration_super_user is still a superuser on Render: run Remove Render superuser first")
+            if not r.ok:
+                # A forced teardown is for sandboxes that may not reach the databases.
+                if not ctx.data.get("force"):
+                    raise JobFailed("can't check for migration_super_user on Render: fix the connection and retry")
+                await self.note(ctx, "WARN couldn't check for migration_super_user on Render")
+        else:
+            await self.note(ctx, "WARN can't check for migration_super_user on Render: the sandbox isn't running")
         if running and not ctx.data.get("fetched"):
             try:
                 await self.fetch(ctx, sid)
