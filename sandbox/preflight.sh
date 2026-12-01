@@ -59,26 +59,14 @@ for var in HEROKU_DATABASE_URL RENDER_DATABASE_URL; do
     warning "$var has a ':' in its password; Getsafe saw tooling break on this. Rotate the credential if anything misbehaves."
   fi
 done
-# The Render superuser, used only if the app role can't set
-# session_replication_role (see the trigger-disable check below): an existing
-# one (RENDER_SUPERUSER_URL), or the one preflight creates.
-if [ -z "${RENDER_SUPERUSER_URL:-}" ] && [ -n "${RENDER_SUPERUSER_PASSWORD:-}" ] && [ ${#BLOCKERS[@]} -eq 0 ]; then
+# The Render superuser preflight creates, used only if the app role can't set
+# session_replication_role (see the trigger-disable check below).
+if [ -n "${RENDER_SUPERUSER_PASSWORD:-}" ] && [ ${#BLOCKERS[@]} -eq 0 ]; then
   case "${RENDER_SUPERUSER_VERIFIER:-}" in
     'SCRAM-SHA-256$'*) ;;
     *) blocker "RENDER_SUPERUSER_VERIFIER must be the SCRAM-SHA-256 hash of RENDER_SUPERUSER_PASSWORD" ;;
   esac
   [ -n "$(render_app_role)" ] || blocker "RENDER_DATABASE_URL must include its user: cutover gives that user everything the migration creates"
-fi
-if [ -n "${RENDER_SUPERUSER_URL:-}" ] && [ ${#BLOCKERS[@]} -eq 0 ]; then
-  if ! url_is_valid "$RENDER_SUPERUSER_URL"; then
-    blocker "RENDER_SUPERUSER_URL is not a valid postgres:// URL (host and database name are required)"
-  elif [ "$(url_database "$RENDER_SUPERUSER_URL")" != "$(url_database "$RENDER_DATABASE_URL")" ]; then
-    blocker "RENDER_SUPERUSER_URL must reach the same host, port and database as RENDER_DATABASE_URL"
-  elif [ -z "$(render_app_role)" ]; then
-    blocker "RENDER_DATABASE_URL must include its user: cutover gives that user everything the migration creates"
-  elif [ "$(url_field "$RENDER_SUPERUSER_URL" user)" = "$(render_app_role)" ]; then
-    blocker "RENDER_SUPERUSER_URL must log in as a different user than RENDER_DATABASE_URL"
-  fi
 fi
 if [ ${#BLOCKERS[@]} -gt 0 ]; then FINISHED=1; finish; exit 1; fi
 write_service_file
@@ -131,10 +119,10 @@ fi
 # -------------------------------------------- trigger-disable permission
 # The schema load and Bucardo disable triggers with session_replication_role
 # = replica. Render's default role can't set it, so the steps log in as a
-# superuser on the same database instead. Unless someone gave an existing one
-# (RENDER_SUPERUSER_URL), preflight creates MIGRATION_SUPER_USER as the app
-# role, with the password the app generated for this migration, and the only
-# thing left for people is asking Render support to make it a superuser.
+# superuser on the same database instead. Preflight creates
+# MIGRATION_SUPER_USER as the app role, with the password the app generated
+# for this migration, and the only thing left for people is asking Render
+# support to make it a superuser.
 # Nobody else ever sees that password: CREATE ROLE gets its SCRAM hash, so it
 # isn't in the SQL Render runs or logs either. Once the superuser can set the
 # parameter, preflight marks it and [render] logs in as it from then on.
@@ -145,59 +133,50 @@ first_line() { printf '%s' "$1" | head -n1 | redact; }
 
 # Sets up the Render superuser; adds a blocker if it isn't ready.
 render_superuser_setup() { # REPLICA_ERR (why the app role can't)
-  local why="$1" su_role su_q host managed=yes exists err support
+  local why="$1" su_role su_q app_q host exists err support drop
   su_role="$(render_superuser_role)"
   su_q="$(psql_app -c "SELECT quote_ident($(lit "$su_role"))")"
   host="$(url_field "$RENDER_DATABASE_URL" host)"
-  [ -z "${RENDER_SUPERUSER_URL:-}" ] || managed=no
   support="ask Render support to make $su_role a superuser on the database at $host by running \`ALTER USER $su_q WITH SUPERUSER;\`, then run preflight again."
   if [ "$su_role" = "$app_role" ]; then
     blocker "the Render role $app_role cannot SET session_replication_role = replica ($why) because it isn't a superuser yet. To fix, $support"
     return
   fi
-  if [ $managed = yes ]; then
-    exists="$(psql_app -c "SELECT rolsuper FROM pg_roles WHERE rolname = $(lit "$su_role")")"
-    if [ -z "$exists" ]; then
-      if ! err="$(psql_app -c "CREATE ROLE $su_q WITH LOGIN PASSWORD $(lit "$RENDER_SUPERUSER_VERIFIER")" 2>&1 >/dev/null)"; then
-        blocker "the Render role $app_role cannot SET session_replication_role = replica ($why), and it couldn't create $su_role to run the migration as instead ($(first_line "$err")). Add an existing Render superuser's URL as the Render superuser URL (in the app: tear down the sandbox, add the URL under Settings > Edit, then create the sandbox again)."
-        return
-      fi
-      info "created the Render role $su_role to run the migration as, with a password only this app has"
-      exists=f
+  exists="$(psql_app -c "SELECT rolsuper FROM pg_roles WHERE rolname = $(lit "$su_role")")"
+  if [ -z "$exists" ]; then
+    if ! err="$(psql_app -c "CREATE ROLE $su_q WITH LOGIN PASSWORD $(lit "$RENDER_SUPERUSER_VERIFIER")" 2>&1 >/dev/null)"; then
+      app_q="$(psql_app -c "SELECT quote_ident($(lit "$app_role"))")"
+      blocker "the Render role $app_role cannot SET session_replication_role = replica ($why), and it couldn't create $su_role to run the migration as instead ($(first_line "$err")). Creating a role takes the CREATEROLE attribute: if $app_role lacks it, ask Render support to grant it on the database at $host by running \`ALTER USER $app_q WITH CREATEROLE;\`, then run preflight again."
+      return
     fi
+    info "created the Render role $su_role to run the migration as, with a password only this app has"
+    exists=f
+  fi
+  if ! err="$(psql_super -c 'SELECT 1' 2>&1 >/dev/null)"; then
+    # It was there already, with another password (or no LOGIN). While it
+    # isn't a superuser, the app role can reset it; a superuser it can't touch.
+    drop="ask Render support to drop it by running \`DROP ROLE $su_q;\`, then run preflight again: it creates the role anew."
+    if [ "$exists" = t ]; then
+      blocker "the Render role $su_role already exists and is a superuser, with a password this app doesn't have ($(first_line "$err")). To fix, $drop"
+      return
+    fi
+    if ! err="$(psql_app -c "ALTER ROLE $su_q WITH LOGIN PASSWORD $(lit "$RENDER_SUPERUSER_VERIFIER")" 2>&1 >/dev/null)"; then
+      blocker "the Render role $su_role already exists with a password this app doesn't have, and $app_role couldn't reset it ($(first_line "$err")). To fix, $drop"
+      return
+    fi
+    info "the Render role $su_role already existed: gave it a password only this app has"
     if ! err="$(psql_super -c 'SELECT 1' 2>&1 >/dev/null)"; then
-      # It was there already, with another password (or no LOGIN). While it
-      # isn't a superuser, the app role can reset it; a superuser it can't touch.
-      local use_url="add its connection URL as the Render superuser URL (in the app: tear down the sandbox, add the URL under Settings > Edit, then create the sandbox again), or ask Render support to drop it by running \`DROP ROLE $su_q;\` so preflight can create it again."
-      if [ "$exists" = t ]; then
-        blocker "the Render role $su_role already exists and is a superuser, with a password this app doesn't have ($(first_line "$err")). Either $use_url"
-        return
-      fi
-      if ! err="$(psql_app -c "ALTER ROLE $su_q WITH LOGIN PASSWORD $(lit "$RENDER_SUPERUSER_VERIFIER")" 2>&1 >/dev/null)"; then
-        blocker "the Render role $su_role already exists with a password this app doesn't have, and $app_role couldn't reset it ($(first_line "$err")). Either $use_url"
-        return
-      fi
-      info "the Render role $su_role already existed: gave it a password only this app has"
-      if ! err="$(psql_super -c 'SELECT 1' 2>&1 >/dev/null)"; then
-        blocker "cannot log in to Render as $su_role, which this app manages: $(first_line "$err")"
-        return
-      fi
+      blocker "cannot log in to Render as $su_role, which this app manages: $(first_line "$err")"
+      return
     fi
-  elif ! err="$(psql_super -c 'SELECT 1' 2>&1 >/dev/null)"; then
-    blocker "cannot connect to Render as $su_role (the Render superuser URL): $(first_line "$err")"
-    return
   fi
   if ! err="$(psql_super -c "$replica_sql" 2>&1 >/dev/null)"; then
-    if [ $managed = yes ]; then
-      blocker "the Render role $app_role cannot SET session_replication_role = replica ($why), so the migration runs as $su_role, whose password only this app has, but it isn't a superuser yet. To fix, $support"
-    else
-      blocker "the Render role $su_role (the Render superuser URL) cannot SET session_replication_role = replica ($(first_line "$err")) because it isn't a superuser yet. To fix, $support"
-    fi
+    blocker "the Render role $app_role cannot SET session_replication_role = replica ($why), so the migration runs as $su_role, whose password only this app has, but it isn't a superuser yet. To fix, $support"
     return
   fi
   mark_state render.superuser
   write_service_file
-  info "steps log in to Render as $su_role$([ $managed = yes ] && printf ', which this app manages' || printf ' (the Render superuser URL)'); cutover gives everything they create to $app_role (the Render database URL)"
+  info "steps log in to Render as $su_role, which this app manages; cutover gives everything they create to $app_role (the Render database URL)"
 }
 
 app_role="$(render_app_role)"
@@ -210,7 +189,7 @@ if render_superuser_in_use; then
   fi
 elif err="$(psql_app -c "$replica_sql" 2>&1 >/dev/null)"; then
   info "Render role $app_role can set session_replication_role = replica"
-elif [ -z "${RENDER_SUPERUSER_URL:-}" ] && has_state render.superuser_removed; then
+elif has_state render.superuser_removed; then
   # Remove Render superuser (remove_superuser.sh) dropped it: this migration is done.
   blocker "the Render role $app_role cannot SET session_replication_role = replica ($(first_line "$err")), and Remove Render superuser already dropped $MIGRATION_SUPER_USER, so preflight won't create it again. To migrate again, create a new migration"
 elif render_superuser_configured; then

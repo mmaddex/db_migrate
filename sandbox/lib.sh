@@ -70,7 +70,7 @@ redact() {
     BEGIN {
       $| = 1;  # line by line, so progress reaches the job log as it happens
       @s = ();
-      for my $k (qw(HEROKU_DATABASE_URL RENDER_DATABASE_URL RENDER_SUPERUSER_URL RENDER_DATABASE_URL_NOGRANT SLACK_WEBHOOK_URL
+      for my $k (qw(HEROKU_DATABASE_URL RENDER_DATABASE_URL RENDER_DATABASE_URL_NOGRANT SLACK_WEBHOOK_URL
                     RENDER_SUPERUSER_PASSWORD RENDER_SUPERUSER_VERIFIER)) {
         my $u = $ENV{$k} // "";
         next unless length $u;
@@ -122,15 +122,12 @@ url_database() {
 render_app_role() { url_field "${RENDER_DATABASE_URL:-}" user; }
 
 # The Render superuser, for when the app role can't set
-# session_replication_role (Render's default role can't). Either one someone
-# set up and gave as RENDER_SUPERUSER_URL, or MIGRATION_SUPER_USER, which
-# preflight creates with the password the app generated for this migration
-# (RENDER_SUPERUSER_PASSWORD) and Render support makes a superuser. Only the
-# app and this sandbox ever have that password.
-render_superuser_configured() { [ -n "${RENDER_SUPERUSER_URL:-}" ] || [ -n "${RENDER_SUPERUSER_PASSWORD:-}" ]; }
-render_superuser_role() {
-  if [ -n "${RENDER_SUPERUSER_URL:-}" ]; then url_field "$RENDER_SUPERUSER_URL" user; else printf '%s' "$MIGRATION_SUPER_USER"; fi
-}
+# session_replication_role (Render's default role can't): MIGRATION_SUPER_USER,
+# which preflight creates with the password the app generated for this
+# migration (RENDER_SUPERUSER_PASSWORD) and Render support makes a superuser.
+# Only the app and this sandbox ever have that password.
+render_superuser_configured() { [ -n "${RENDER_SUPERUSER_PASSWORD:-}" ]; }
+render_superuser_role() { printf '%s' "$MIGRATION_SUPER_USER"; }
 # Whether the steps log in as it: preflight marks it (render.superuser) once
 # it can set session_replication_role, and [render] is that user from then on.
 render_superuser_in_use() { render_superuser_configured && has_state render.superuser; }
@@ -169,9 +166,7 @@ service_section() { # NAME URL [USER PASSWORD [NO_CHANNEL_BINDING]]
 
 # The Render superuser's section, if there is one.
 render_superuser_section() { # NAME
-  if [ -n "${RENDER_SUPERUSER_URL:-}" ]; then
-    service_section "$1" "$RENDER_SUPERUSER_URL" "" "" no_channel_binding
-  elif [ -n "${RENDER_SUPERUSER_PASSWORD:-}" ]; then
+  if render_superuser_configured; then
     service_section "$1" "$RENDER_DATABASE_URL" "$MIGRATION_SUPER_USER" "$RENDER_SUPERUSER_PASSWORD" no_channel_binding
   fi
 }
@@ -184,7 +179,7 @@ render_superuser_section() { # NAME
 #                   confirmed it (render_superuser_in_use), else [render_app]
 write_service_file() {
   local tmp var old_umask
-  for var in HEROKU_DATABASE_URL RENDER_DATABASE_URL RENDER_SUPERUSER_URL; do
+  for var in HEROKU_DATABASE_URL RENDER_DATABASE_URL; do
     if [ -n "${!var:-}" ] && ! url_is_valid "${!var}"; then die "$var is not a valid postgres:// URL"; fi
   done
   old_umask="$(umask)"

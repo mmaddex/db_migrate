@@ -283,8 +283,6 @@ function renderNew() {
         'From <code>heroku config:get DATABASE_URL -a &lt;app&gt;</code>.')}
       ${secretField('render_url', 'Render database URL (external)', 'postgresql://user:password@dpg-….render.com/dbname',
         'The <em>external</em> URL from the database\'s Connect menu. Allow the sandbox\'s outbound IP in the database\'s inbound IP rules.')}
-      ${secretField('render_superuser_url', 'Render superuser URL (optional)', 'postgresql://migration_super_user:password@dpg-….render.com/dbname',
-        SUPERUSER_HINT)}
       <details><summary>Advanced</summary>
         <div class="form">
           <div class="cols-2">
@@ -330,10 +328,6 @@ function renderNew() {
     }
   });
 }
-
-const SUPERUSER_HINT = 'Usually leave this blank. If the Render user can\'t disable triggers, preflight creates migration_super_user '
-  + 'with a password only this app has, and asks you to have Render support make it a superuser. Fill this in only to use '
-  + 'a superuser that already exists on the same database instead.';
 
 function secretField(name, label, placeholder, hint) {
   return `<label class="field"><span class="label">${esc(label)}</span>
@@ -526,11 +520,10 @@ function keysSteps(v, running, cleanupDone) {
 }
 
 // Remove Render superuser: shown when the steps logged in as
-// migration_super_user, the superuser preflight created. One given as the
-// Render superuser URL isn't pg-migrate's to drop.
+// migration_super_user, the superuser preflight created.
 function superuserStep(v, running, cleanupDone) {
   const mk = markers(v);
-  if ((v.target && v.target.superuser) || !(mk['render.superuser'] || mk['render.superuser_removed'])) return null;
+  if (!(mk['render.superuser'] || mk['render.superuser_removed'])) return null;
   const done = !!mk['render.superuser_removed'];
   const ready = cleanupDone || !mk['sync.started'];
   return { key: 'remove_superuser', title: 'Remove Render superuser', done, danger: true,
@@ -790,8 +783,7 @@ function drawSettings(v) {
   patch($('#d-settings'), `<dl class="kv">
     <dt>Heroku</dt><dd class="mono">${esc(v.source.display) || '–'}</dd>
     <dt>Render</dt><dd class="mono">${esc(v.target.display) || '–'}</dd>
-    <dt>Render superuser</dt><dd>${v.target.superuser ? `<span class="mono">${esc(v.target.superuser)}</span>`
-      : '<span class="mono">migration_super_user</span>, if needed: preflight creates it with a password only this app has'}</dd>
+    <dt>Render superuser</dt><dd><span class="mono">migration_super_user</span>, if needed: preflight creates it with a password only this app has</dd>
     <dt>Schemas</dt><dd class="mono">${esc(v.schemas)}</dd>
     <dt>Sync name</dt><dd class="mono">${esc(v.sync_name)}</dd>
     <dt>Plan</dt><dd class="mono">${esc(v.plan)}</dd>
@@ -1038,7 +1030,6 @@ function editSettings(id) {
     <label class="field"><span class="label">Title</span><input class="input" name="title" value="${esc(v.title)}"></label>
     ${secretField('heroku_url', 'Heroku database URL', 'leave blank to keep the current value', '')}
     ${secretField('render_url', 'Render database URL (external)', 'leave blank to keep the current value', '')}
-    ${secretField('render_superuser_url', 'Render superuser URL (optional)', 'leave blank to keep the current value', SUPERUSER_HINT)}
     <label class="field"><span class="label">Schemas</span><input class="input mono" name="schemas" value="${esc(v.schemas)}"><span class="err" data-err="schemas"></span></label>
     <label class="field"><span class="label">Sync name</span><input class="input mono" name="sync_name" value="${esc(v.sync_name)}"><span class="err" data-err="sync_name"></span></label>
     <label class="field"><span class="label">Plan</span><select class="input" name="plan">${plans.map((p) => `<option ${p === v.plan ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select></label>

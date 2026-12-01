@@ -113,9 +113,8 @@ def ts() -> str:
 def migration_secret_strings(s: dict) -> list[str]:
     """What to scrub from a migration's job logs: its URLs and their
     passwords, its webhook, and the Render superuser's password and verifier."""
-    return secret_strings(*(s.get(k, "") for k in ("heroku_url", "render_url", "render_superuser_url",
-                                                    "slack_webhook_url", "render_superuser_password",
-                                                    "render_superuser_verifier")))
+    return secret_strings(*(s.get(k, "") for k in ("heroku_url", "render_url", "slack_webhook_url",
+                                                    "render_superuser_password", "render_superuser_verifier")))
 
 
 @dataclass
@@ -344,12 +343,9 @@ class Engine:
         s = self.migration_secrets(m)
         env = {"HEROKU_DATABASE_URL": s["heroku_url"], "RENDER_DATABASE_URL": s["render_url"],
                "SYNC_NAME": m["sync_name"], "SCHEMAS": m["schemas"], "SANDBOX_LABEL": m["id"]}
-        # The Render superuser, if preflight finds the app role can't disable
-        # triggers: an existing one someone gave, else the one preflight
-        # creates with the password the app generated.
-        if s.get("render_superuser_url"):
-            env["RENDER_SUPERUSER_URL"] = s["render_superuser_url"]
-        elif s.get("render_superuser_password"):
+        # The password for migration_super_user, which preflight creates if it
+        # finds the app role can't disable triggers.
+        if s.get("render_superuser_password"):
             env["RENDER_SUPERUSER_PASSWORD"] = s["render_superuser_password"]
             env["RENDER_SUPERUSER_VERIFIER"] = s["render_superuser_verifier"]
         if s.get("slack_webhook_url"):
