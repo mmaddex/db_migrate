@@ -83,8 +83,7 @@ umask 022
 # (RENDER_SUPERUSER_PASSWORD; RENDER_SUPERUSER_VERIFIER is its SCRAM hash).
 # Render support makes it a superuser; once it can set the parameter, every
 # step logs in as it, and cutover gives what it created to the user in
-# RENDER_DATABASE_URL. RENDER_SUPERUSER_URL, if set, names an existing
-# superuser to use instead (see render_superuser_configured in lib.sh).
+# RENDER_DATABASE_URL.
 : "${MIGRATION_SUPER_USER:=migration_super_user}"
 : "${PGCONNECT_TIMEOUT:=15}"
 : "${PGAPPNAME:=pg-migrate}"

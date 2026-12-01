@@ -17,9 +17,7 @@
 #
 # Everything that could stop the drop is checked before anything changes:
 # the app role's right to drop the role, objects in other databases, and
-# other sessions logged in as it. Only the role pg-migrate manages is
-# removed: a superuser given as RENDER_SUPERUSER_URL belongs to whoever set
-# it up, so this leaves it.
+# other sessions logged in as it.
 set -euo pipefail
 # shellcheck source=sandbox/env.sh
 . "$(dirname "$0")/env.sh"
@@ -37,10 +35,6 @@ for a in "$@"; do
   esac
 done
 
-if [ -n "${RENDER_SUPERUSER_URL:-}" ]; then
-  say "the steps use $(render_superuser_role) from the Render superuser URL. pg-migrate didn't create it, so it leaves it: drop it yourself once nobody needs it"
-  exit 0
-fi
 if ! render_superuser_configured; then
   say "this migration has no Render superuser"
   exit 0

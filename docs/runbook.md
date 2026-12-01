@@ -199,8 +199,7 @@ migration. Each migration gets its own sandbox.
    the step again: it finds the role gone and records that. Afterwards
    every script that still uses Render logs in as the Render database URL's
    user, which owns everything the migration created, and preflight won't
-   create `migration_super_user` again. A superuser given as the Render
-   superuser URL isn't pg-migrate's, so the step doesn't appear for it.
+   create `migration_super_user` again.
 4. **Tear down** saves a final copy of the artifacts and terminates the
    sandbox. It refuses until the cleanup has succeeded, unless no sync was
    ever started: only **Start sync** puts anything of Bucardo's on Heroku. A

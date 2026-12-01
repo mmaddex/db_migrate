@@ -161,15 +161,10 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      database URL stays the app's own credential.
      - If `migration_super_user` already exists, preflight gives it the app's
        password while it isn't a superuser yet. If it's already a superuser
-       with a password the app doesn't have, preflight asks you to add its
-       URL as the migration's optional Render superuser URL, or to have
-       Render support drop it.
-     - To use a superuser that already exists, put its URL in the Render
-       superuser URL instead; preflight then uses it rather than creating
-       one.
+       with a password the app doesn't have, preflight asks you to have
+       Render support drop it, so it can create it again.
      - After the migration, **Remove Render superuser** drops
-       `migration_super_user` again (see step 6). One given as the Render
-       superuser URL isn't pg-migrate's, so it stays.
+       `migration_super_user` again (see step 6).
 2. **Schema** loads the Heroku schema into Render *without* its
    `CREATE INDEX` statements. Constraints stay, and so do the unique indexes
    that foreign keys or Bucardo's keys depend on.

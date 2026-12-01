@@ -85,19 +85,8 @@ echo "bash $BASH_VERSION"
   check "redacts superuser password and verifier" 'a **** b ****' \
     "$(printf 'a %s b %s\n' "$RENDER_SUPERUSER_PASSWORD" "$RENDER_SUPERUSER_VERIFIER" | redact)"
 
-  # An existing superuser's URL wins over the managed one; a channel_binding
-  # in that URL is kept.
-  export RENDER_SUPERUSER_URL='postgresql://old_super:sup3r@dpg-abc-a.oregon-postgres.render.com/r_db?channel_binding=require'
-  write_service_file
-  check "URL: superuser section"      1 "$(section render_super | grep -c '^user=old_super$')"
-  check "URL: render uses it"         1 "$(section render | grep -c '^user=old_super$')"
-  check "URL: keeps its channel_binding" "channel_binding=require" "$(section render_super | grep '^channel_binding=')"
-  check "URL: role name"              old_super "$(render_superuser_role)"
-  check "redacts superuser URL"       'a **** b ****' "$(printf 'a %s b %s\n' "$RENDER_SUPERUSER_URL" sup3r | redact)"
   clear_state render.superuser
-  write_service_file
-  check "URL: render is the app role until preflight marks it" 1 "$(section render | grep -c '^user=r_user$')"
-  unset RENDER_SUPERUSER_URL RENDER_SUPERUSER_PASSWORD RENDER_SUPERUSER_VERIFIER
+  unset RENDER_SUPERUSER_PASSWORD RENDER_SUPERUSER_VERIFIER
   write_service_file
 
   SCHEMAS=" public , o'brien "
