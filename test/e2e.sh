@@ -11,8 +11,9 @@
 # verifier). With E2E_SUPERUSER=yes the app role (migrator) gets no grant, as
 # on Render: preflight creates migration_super_user with that password, the
 # test runs the SQL preflight shows for Render support, every step then logs
-# in as it, and cutover must give everything back to migrator. With no, the
-# app role can disable triggers and preflight must create nothing.
+# in as it, migrator can only read what they create, and cutover must give
+# everything to migrator. With no, the app role can disable triggers and
+# preflight must create nothing.
 #
 # Flow: preflight (blocked by missing grant, then by tables without a key
 # Bucardo can use) -> keys.sh add -> preflight passes -> schema -> start_sync
@@ -248,6 +249,35 @@ owners="$(dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHE
 pass "tables belong to $STEP_ROLE, the role the steps log in as"
 mig /opt/migrate/schema.sh >/dev/null 2>&1 || fail "schema.sh is not idempotent"
 pass "rerun is a no-op"
+if [ "$E2E_SUPERUSER" = yes ]; then
+  step "migrator, the app role, can read what schema.sh loaded but not change it"
+  grep -q 'migrator can now read the migrated tables (read-only)' "${TMPDIR:-/tmp}/pgm-schema.txt" \
+    || fail "schema.sh did not report giving migrator read access"
+  # Every table, view and materialized view (unpopulated until cutover, so
+  # checked by privilege) and every sequence: SELECT, and nothing that writes.
+  q="SELECT count(*) FILTER (WHERE NOT has_table_privilege('migrator', c.oid, 'SELECT')) || ' ' ||
+            count(*) FILTER (WHERE has_table_privilege('migrator', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname IN ('public','billing','heroku_ext') AND c.relkind IN ('r','p','v','m','f')"
+  [ "$(admin_dst -c "$q")" = "0 0" ] || fail "migrator's table privileges (missing SELECT, has writes): $(admin_dst -c "$q")"
+  q="SELECT count(*) FILTER (WHERE NOT has_sequence_privilege('migrator', c.oid, 'SELECT')) || ' ' ||
+            count(*) FILTER (WHERE has_sequence_privilege('migrator', c.oid, 'USAGE,UPDATE'))
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname IN ('public','billing','heroku_ext') AND c.relkind = 'S'"
+  [ "$(admin_dst -c "$q")" = "0 0" ] || fail "migrator's sequence privileges (missing SELECT, has USAGE or UPDATE): $(admin_dst -c "$q")"
+  q="SELECT bool_and(has_schema_privilege('migrator', nspname, 'USAGE')) || ' ' || bool_or(has_schema_privilege('migrator', nspname, 'CREATE'))
+     FROM pg_namespace WHERE nspname IN ('billing','heroku_ext')"
+  [ "$(admin_dst -c "$q")" = "true false" ] || fail "migrator's schema privileges (USAGE, CREATE): $(admin_dst -c "$q")"
+  for rel in public.orders billing.invoices public.order_tokens billing.invoice_number_seq; do
+    app_dst -c "SELECT count(*) FROM $rel" >/dev/null || fail "migrator can't read $rel before cutover"
+  done
+  for sql in "INSERT INTO public.products (sku, title, price_cents) VALUES ('SKU-RO', 'read-only', 1)" \
+             "DELETE FROM billing.invoices" "SELECT nextval('billing.invoice_number_seq')" \
+             "CREATE TABLE billing.probe (id int)"; do
+    if app_dst -c "$sql" >/dev/null 2>&1; then fail "migrator could run this before cutover: $sql"; fi
+  done
+  pass "SELECT on every table, view and sequence; no writes, nextval or DDL"
+fi
 
 # ---------------------------------------------------------- first sync run
 step "start_sync.sh with writes running; wait for the copy"
@@ -278,6 +308,11 @@ pass "Bucardo reinstalled after reset"
 mig /opt/migrate/start_sync.sh >/dev/null 2>&1 || fail "start_sync.sh is not idempotent"
 wait_phase copied 300
 mig /opt/migrate/status.sh >"${TMPDIR:-/tmp}/pgm-status.txt"; head -n 14 "${TMPDIR:-/tmp}/pgm-status.txt"
+if [ "$E2E_SUPERUSER" = yes ]; then
+  # reset_target truncated the tables; the grants survive it.
+  [ "$(app_dst -c "SELECT count(*) FROM public.customers")" -gt 0 ] || fail "migrator can't read the copied rows before cutover"
+  pass "migrator reads the copied rows while Bucardo replicates"
+fi
 # The keys Bucardo chose for the tables without a primary key.
 goat="$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "
   SELECT schemaname || '.' || tablename || '=' || pkey FROM bucardo.goat

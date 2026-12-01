@@ -176,14 +176,14 @@ render_superuser_setup() { # REPLICA_ERR (why the app role can't)
   fi
   mark_state render.superuser
   write_service_file
-  info "steps log in to Render as $su_role, which this app manages; cutover gives everything they create to $app_role (the Render database URL)"
+  info "steps log in to Render as $su_role, which this app manages; cutover gives everything they create to $app_role (the Render database URL), which can read it from Load schema on"
 }
 
 app_role="$(render_app_role)"
 if render_superuser_in_use; then
   # An earlier preflight in this sandbox confirmed it; the steps log in as it.
   if err="$(psql_super -c "$replica_sql" 2>&1 >/dev/null)"; then
-    info "steps log in to Render as $(render_superuser_role); cutover gives everything they create to $app_role (the Render database URL)"
+    info "steps log in to Render as $(render_superuser_role); cutover gives everything they create to $app_role (the Render database URL), which can read it from Load schema on"
   else
     blocker "the Render role $(render_superuser_role) can no longer SET session_replication_role = replica ($(first_line "$err"))"
   fi

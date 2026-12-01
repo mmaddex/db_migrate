@@ -131,6 +131,38 @@ If Status says *Needs attention* because Bucardo or the watchdog stopped,
 **More actions > Restart Bucardo / watchdog** reruns `start_sync.sh`, which
 starts whatever stopped. To start the copy over, use **Reset Render target**.
 
+### Reading Render before cutover
+
+When the steps log in as `migration_super_user`, it owns everything they
+create. Load schema therefore gives the user in the Render database URL
+read-only access to what it loads, in the same transaction. That user can
+`SELECT` from every table, view, materialized view and sequence in the
+migrated schemas. It can't write, call `nextval` or change the schema.
+Cutover then makes it the owner, with every privilege. (If that user can
+disable triggers itself, preflight creates no superuser, the steps log in as
+that user, and it owns everything from the start.)
+
+Use this to check data or try read-only queries on Render, with these
+limits:
+
+- **The data isn't final.** During the copy, tables fill one at a time and
+  foreign keys aren't checked, so a row can reference one that isn't there
+  yet. While Bucardo replicates, Render is as far behind Heroku as
+  replication is. Materialized views stay empty, and reading one fails,
+  until cutover refreshes them.
+- **Keep reads short.** A query holds a lock on every table it reads until
+  its transaction ends, and these steps wait for it:
+  - Cut over changes each table's owner under an exclusive lock and gives
+    up after 60 seconds. Run it again once the reads finish.
+  - The copy and Reset Render target empty tables with `TRUNCATE`.
+  - Build indexes waits for older transactions before each
+    `CREATE INDEX CONCURRENTLY` can finish.
+
+  Before cutover, don't point anything at Render that keeps a transaction
+  open, such as a reporting job or an idle-in-transaction connection pool.
+- **Don't switch the app yet.** Its writes fail with `permission denied`
+  until cutover.
+
 ## 3. Rehearse
 
 Run the whole flow, cutover included, against a staging app as a second
@@ -152,11 +184,15 @@ migration. Each migration gets its own sandbox.
 
 3. Optional: **More actions > Snapshot sandbox**.
 4. **Cut over.** The dialog asks you to confirm the two steps above and type
-   the migration name. The step does five things:
+   the migration name. The step does six things:
    - waits for replication;
    - compares exact row counts on every table;
    - sets sequences;
    - refreshes materialized views and runs ANALYZE;
+   - if the steps logged in as `migration_super_user`, gives everything it
+     created to the user in the Render database URL, which could only read
+     it until now (see
+     [Reading Render before cutover](#reading-render-before-cutover));
    - stops Bucardo.
 
    If it reports a `MISMATCH`, **do not switch the app**. Bucardo keeps

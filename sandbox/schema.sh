@@ -14,6 +14,11 @@
 #                          the key of a table without a primary key
 #
 # Refuses to run if any target table already contains rows.
+#
+# When the steps log in as the Render superuser, the same transaction gives
+# the app role (the user in RENDER_DATABASE_URL) read-only access to what it
+# loads, so the app can read the migrated tables before cutover makes it
+# their owner.
 set -euo pipefail
 # shellcheck source=sandbox/env.sh
 . "$(dirname "$0")/env.sh"
@@ -43,7 +48,12 @@ if [ -n "$nonempty" ]; then
 fi
 if [ "$target_tables" -gt 0 ]; then
   if has_state schema.done; then
-    log "schema already loaded at $(state_time schema.done) ($target_tables tables); nothing to do"
+    log "schema already loaded at $(state_time schema.done) ($target_tables tables); nothing to load"
+    if render_superuser_in_use; then
+      app_read_grant_sql | psql_dst -f - >/dev/null 2> >(redact >&2) \
+        || die "giving $(render_app_role) read access to the migrated tables failed (see above)"
+      log "$(render_app_role) can read the migrated tables (read-only)"
+    fi
     exit 0
   fi
   die "Render already has $target_tables table(s) in $SCHEMAS that schema.sh did not load. Drop them, or run reset_target.sh --drop-schema --confirm."
@@ -107,10 +117,15 @@ grep -q '^CREATE \(UNIQUE \)\?INDEX ' "$OUT/schema_no_indexes.sql" \
 log "loading extensions into Render"
 psql_dst -1 -f "$OUT/extensions.sql" 2>&1 >/dev/null | redact >&2 \
   || die "loading extensions failed (see output above)"
+# With the Render superuser, the same transaction gives the app role read
+# access (app_read_grant_sql), so the schema never lands without it.
 log "loading schema without indexes into Render (single transaction)"
-psql_dst -1 -f "$OUT/schema_no_indexes.sql" 2>&1 >/dev/null | redact >&2 \
+{ cat "$OUT/schema_no_indexes.sql"; app_read_grant_sql; } | psql_dst -1 -f - 2>&1 >/dev/null | redact >&2 \
   || die "loading schema_no_indexes.sql failed; nothing was committed"
 
 mark_state schema.done
+if render_superuser_in_use; then
+  log "$(render_app_role) can now read the migrated tables (read-only); cutover makes it their owner"
+fi
 log "schema loaded: $n_tables table(s); $n_indexes index(es) deferred to build_indexes.sh"
 say "schema: loaded $n_tables tables, deferred $n_indexes indexes (artifacts in $OUT)"

@@ -132,6 +132,39 @@ render_superuser_role() { printf '%s' "$MIGRATION_SUPER_USER"; }
 # it can set session_replication_role, and [render] is that user from then on.
 render_superuser_in_use() { render_superuser_configured && has_state render.superuser; }
 
+# While the steps log in as the Render superuser, it owns everything they
+# create, so until cutover the app role couldn't read any of it. This SQL
+# grants the app role read-only access: USAGE on the migrated schemas and on
+# the schemas their extensions live in, and SELECT on their tables, views,
+# materialized views and sequences. SELECT on a sequence reads it; nextval
+# needs USAGE, which it doesn't get. Bucardo's own schema is left out.
+# Idempotent. Prints nothing when the steps log in as the app role, which
+# owns what they create. Cutover's REASSIGN OWNED then makes the app role the
+# owner, with every privilege, and these grants fold into the owner's.
+app_read_grant_sql() {
+  render_superuser_in_use || return 0
+  local role
+  role="$(lit "$(render_app_role)")"
+  cat <<SQL
+DO \$grant\$
+DECLARE s text;
+BEGIN
+  FOR s IN
+    SELECT n.nspname FROM pg_catalog.pg_namespace n
+    WHERE (n.nspname = ANY ($(schemas_sql))
+           OR n.oid IN (SELECT extnamespace FROM pg_catalog.pg_extension))
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'bucardo')
+    ORDER BY 1
+  LOOP
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s, $role);
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, $role);
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, $role);
+  END LOOP;
+END
+\$grant\$;
+SQL
+}
+
 # One service file section. With USER, logs in as USER with PASSWORD instead
 # of the URL's user. sslmode defaults to require unless the URL sets it; with
 # NO_CHANNEL_BINDING, channel_binding defaults to disable unless the URL sets

@@ -172,11 +172,21 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
        password while it isn't a superuser yet. If it's already a superuser
        with a password the app doesn't have, preflight asks you to have
        Render support drop it, so it can create it again.
+     - Until cutover, `migration_super_user` owns everything the steps
+       create. Load schema gives the user in the Render database URL
+       read-only access to it (step 2), and cutover makes that user the
+       owner (step 5).
      - After the migration, **Remove Render superuser** drops
        `migration_super_user` again (see step 6).
 2. **Schema** loads the Heroku schema into Render *without* its
    `CREATE INDEX` statements. Constraints stay, and so do the unique indexes
-   that foreign keys or Bucardo's keys depend on.
+   that foreign keys or Bucardo's keys depend on. When the steps log in as
+   the Render superuser, the same transaction gives the user in the Render
+   database URL read-only access: `USAGE` on the migrated schemas and on
+   the schemas their extensions are in, and `SELECT` on their tables, views,
+   materialized views and sequences. That user can't write, call `nextval`
+   or change the schema until cutover. See
+   [docs/runbook.md](docs/runbook.md#reading-render-before-cutover).
 3. **Start sync** configures one Bucardo relgroup and one sync with
    `onetimecopy=1`. Bucardo copies everything, then replicates changes. A
    watchdog restarts Bucardo or the local Postgres if either stops.
@@ -189,7 +199,8 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
    - refreshes materialized views and runs ANALYZE;
    - if the steps logged in as the Render superuser, gives everything it
      created (schemas, tables, sequences, views, extensions) to the user in
-     the Render database URL, so the app can use it;
+     the Render database URL. That user, which could only read until now,
+     becomes the owner, with every privilege;
    - stops Bucardo.
 6. **Clean up Heroku** drops the `bucardo` schema and its triggers.
    **Remove Render superuser**, when the steps logged in as
