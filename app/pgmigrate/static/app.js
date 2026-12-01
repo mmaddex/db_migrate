@@ -783,7 +783,6 @@ function drawSettings(v) {
   patch($('#d-settings'), `<dl class="kv">
     <dt>Heroku</dt><dd class="mono">${esc(v.source.display) || '–'}</dd>
     <dt>Render</dt><dd class="mono">${esc(v.target.display) || '–'}</dd>
-    <dt>Render superuser</dt><dd><span class="mono">migration_super_user</span>, if needed: preflight creates it with a password only this app has</dd>
     <dt>Schemas</dt><dd class="mono">${esc(v.schemas)}</dd>
     <dt>Sync name</dt><dd class="mono">${esc(v.sync_name)}</dd>
     <dt>Plan</dt><dd class="mono">${esc(v.plan)}</dd>
