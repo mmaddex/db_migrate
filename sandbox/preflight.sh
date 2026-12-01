@@ -253,11 +253,13 @@ else
         "isn't available"*) fix=". Stop using it on Heroku, or replace it with one Render offers" ;;
         *) fix="" ;;
       esac
+      # A warning for every one, used or not, and a blocker for a used one.
       users="$(extension_users "$ext")"
       if [ -n "$users" ]; then
+        warning "extension $ext $why. USED by $SCHEMAS ($users): Load schema would fail without it"
         blocker "extension $ext $why, and $SCHEMAS use it: $users$fix"
       else
-        warning "extension $ext $why. Nothing in $SCHEMAS depends on it, so Load schema skips it; check that the app's queries and functions don't call it"
+        warning "extension $ext $why. NOT USED by anything in $SCHEMAS: Load schema skips it. Check that the app's queries and function bodies don't call it"
       fi
       continue
     fi

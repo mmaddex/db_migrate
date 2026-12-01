@@ -125,16 +125,18 @@ missing=""
       continue
     fi
     why="$(extension_why "$ext" "$res")"
-    printf -- '-- skipped: %s %s\n' "$ext" "$why"
     users="$(extension_users "$ext")"
     if [ -n "$users" ]; then
-      missing="${missing:+$missing; }extension $ext $why, and $SCHEMAS use it: $users"
+      printf -- '-- missing: %s %s, and %s use it\n' "$ext" "$why" "$SCHEMAS"
+      warn "extension $ext $why. USED by $SCHEMAS ($users): the schema can't load without it"
+      missing="${missing:+$missing, }$ext"
     else
-      warn "skipped extension $ext: it $why, and nothing in $SCHEMAS uses it"
+      printf -- '-- skipped: %s %s, and nothing in %s uses it\n' "$ext" "$why" "$SCHEMAS"
+      warn "extension $ext $why. NOT USED by anything in $SCHEMAS: skipped it"
     fi
   done <<<"$exts"
 } >"$OUT/extensions.sql"
-[ -z "$missing" ] || die "the schema wasn't loaded (preflight blocks on this): $missing"
+[ -z "$missing" ] || die "the schema wasn't loaded: it uses extensions Render can't create (see above; preflight blocks on this): $missing"
 
 # ------------------------------------------------------------------- load
 # With the Render superuser, the same transaction gives the app role read

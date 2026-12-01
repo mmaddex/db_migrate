@@ -156,12 +156,13 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      runs the same transaction and commits it. If Render can't create an
      extension, preflight looks for what in the migrated schemas uses it:
      column and domain types, defaults, constraints, indexes, views,
-     triggers and function signatures. If something does, it blocks and
-     names those objects. If nothing does, it warns, and Load schema skips
-     the extension. Function bodies aren't checked, so make sure the app
-     doesn't call a skipped extension. Preflight also warns when Render's
-     version is older than Heroku's, or when Render already has the
-     extension in another schema.
+     triggers and function signatures. It warns about every such extension,
+     starting with **USED** (and by what) or **NOT USED**. A used one also
+     blocks, because the schema can't load without it. Load schema skips an
+     unused one and logs the same warning. Function bodies aren't checked,
+     so make sure the app doesn't call a skipped extension. Preflight also
+     warns when Render's version is older than Heroku's, or when Render
+     already has the extension in another schema.
    - **Replication keys.** A table needs a primary key, or a unique index
      without a predicate or expressions whose columns hold no NULLs. For the
      others, `keys.sh` writes SQL that adds a surrogate key without locking
