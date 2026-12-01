@@ -128,8 +128,9 @@ Give them a key by hand.
    download.
 
 If Status says *Needs attention* because Bucardo or the watchdog stopped,
-**More actions > Restart Bucardo / watchdog** reruns `start_sync.sh`, which
-starts whatever stopped. To start the copy over, use **Reset Render target**.
+or because Bucardo is running without the sync, **More actions > Restart
+Bucardo / watchdog** reruns `start_sync.sh`, which starts whatever stopped.
+To start the copy over, use **Reset Render target**.
 
 ## 3. Rehearse
 
@@ -250,14 +251,19 @@ are in `sandbox/`.
      comment in `start_sync.sh` says why.
   6. `bucardo start` if Bucardo isn't running
      ([starting Bucardo](https://bucardo.org/Bucardo/cli/#starting-bucardo)).
+     If Bucardo is running without the sync, it stops Bucardo and starts it
+     again.
   7. Start the watchdog if it isn't running.
+  8. Wait until Bucardo runs the sync, and fail with the reason if it
+     can't, for example because a database is unreachable.
 
   On a restart, steps 2 to 5 are already done. Bucardo sets `onetimecopy`
   back to 0 when the initial copy finishes, so a restart after that resumes
   replicating changes and doesn't copy again. The watchdog (`watchdog.sh`)
   is part of pg-migrate, not Bucardo: every minute it restarts the control
-  Postgres or Bucardo if either has stopped. The button is enabled from Start
-  sync until cutover.
+  Postgres or Bucardo if either has stopped, and restarts Bucardo if it's
+  running without the sync. The button is enabled from Start sync until
+  cutover.
 - **Reset Render target** runs `reset_target.sh --confirm`. It stops the
   watchdog, runs `bucardo stop`
   ([stopping Bucardo](https://bucardo.org/Bucardo/cli/#stopping-bucardo)),
@@ -277,6 +283,15 @@ are in `sandbox/`.
   every script is idempotent, and destructive ones ask for confirmation.
 - **Bucardo keeps failing.** Status shows "last Bucardo run failed" with the
   reason. The Bucardo log is under Status.
+- **Heroku or Render was unreachable for a while.** Bucardo restarts itself
+  when it loses a database. If the database is still down when it starts,
+  the sync fails validation, and Bucardo 5.6.0 never validates it again: it
+  keeps running without the sync. Its log says `Validation of sync ...
+  FAILED` and `Active syncs: 0`. Changes made on Heroku meanwhile aren't
+  lost: Bucardo's triggers keep them on Heroku. Status says Bucardo is
+  running without the sync, and the watchdog restarts Bucardo once both
+  databases answer, which replicates them. **Restart Bucardo / watchdog**
+  does the same right away.
 - **The web app was redeployed mid-step.** Nothing to do: the job resumes
   and its log says so.
 - **A script in the image is wrong.** Fix it in `sandbox/`, deploy, rebuild
