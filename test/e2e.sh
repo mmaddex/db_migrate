@@ -316,6 +316,8 @@ src -c "UPDATE public.customers SET name = name || ' (edited)' WHERE id % 97 = 0
 src -c "DELETE FROM public.orders WHERE id IN (SELECT o.id FROM public.orders o WHERE o.status = 'cancelled' AND NOT EXISTS (SELECT 1 FROM billing.invoices i WHERE i.order_id = o.id) LIMIT 25)"
 src -c "SELECT nextval('billing.invoice_number_seq') FROM generate_series(1, 50)" >/dev/null
 src -c "INSERT INTO public.products (sku, title, price_cents) VALUES ('SKU-NEW', 'Late product', 999)"
+# A schema migration that slipped past the freeze: Bucardo doesn't replicate it.
+src -c "CREATE INDEX orders_created_idx ON public.orders (created_at)"
 sleep 5
 stop_writer
 pass "writer stopped (this is the 'writes to Heroku have stopped' moment)"
@@ -324,7 +326,25 @@ pass "writer stopped (this is the 'writes to Heroku have stopped' moment)"
 step "cutover.sh"
 set +e; mig /opt/migrate/cutover.sh >/dev/null 2>&1; rc=$?; set -e
 [ $rc -ne 0 ] || fail "cutover ran without --confirm"
+# Refuses while the index added on Heroku during replication is missing on
+# Render, then while Render's copy is invalid, as a failed concurrent build
+# leaves it; Bucardo keeps running.
+cutover_refuses() { # GREP-PATTERN
+  set +e; out="$(mig /opt/migrate/cutover.sh --confirm 2>&1)"; rc=$?; set -e
+  [ $rc -ne 0 ] || fail "cutover ran with Render's indexes different from Heroku's"
+  grep -q "$1" <<<"$out" || { printf '%s\n' "$out" >&2; fail "cutover did not report: $1"; }
+  [ "$(mig /opt/migrate/status.sh --json | jq -r '.phase + " " + (.processes.bucardo | tostring)')" = "replicating true" ] \
+    || fail "a refused cutover did not leave Bucardo replicating"
+}
+cutover_refuses 'MISMATCH  index public.orders_created_idx  on Heroku, not Render: CREATE INDEX orders_created_idx ON public.orders USING btree (created_at)'
+if dst -c "CREATE UNIQUE INDEX CONCURRENTLY orders_created_idx ON public.orders (status)" 2>/dev/null; then
+  fail "a unique index on orders.status should fail to build"
+fi
+cutover_refuses 'MISMATCH  index public.orders_created_idx  invalid on Render'
+dst -c "DROP INDEX CONCURRENTLY public.orders_created_idx" -c "CREATE INDEX CONCURRENTLY orders_created_idx ON public.orders (created_at)"
+pass "cutover refuses missing and invalid indexes and leaves Bucardo running"
 mig /opt/migrate/cutover.sh --confirm | tee "${TMPDIR:-/tmp}/pgm-cutover.txt"
+grep -q 'indexes: all [0-9]* on Heroku present and valid on Render' "${TMPDIR:-/tmp}/pgm-cutover.txt" || fail "cutover did not report the index check"
 wait_phase cutover-done 10
 if [ "$E2E_SUPERUSER" = yes ]; then
   grep -q 'ownership: everything migration_super_user created on Render now belongs to migrator' "${TMPDIR:-/tmp}/pgm-cutover.txt" \

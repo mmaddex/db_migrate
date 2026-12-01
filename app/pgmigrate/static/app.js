@@ -572,7 +572,7 @@ function stepModel(v) {
     { key: 'build_indexes', title: 'Build indexes', done: !!mk['indexes.done'],
       desc: 'Builds the deferred indexes concurrently on Render.', enabled: running && ['copied', 'indexing', 'replicating'].includes(phase) && !mk['indexes.done'] },
     { key: 'cutover', title: 'Cut over', done: !!mk['cutover.done'], danger: true,
-      desc: 'After Heroku writes stop: waits for replication, checks exact counts, sets sequences, stops Bucardo.',
+      desc: 'After Heroku writes stop: checks indexes, waits for replication, checks exact counts, sets sequences, stops Bucardo.',
       enabled: running && phase === 'replicating' },
     { key: 'cleanup_source', title: 'Clean up Heroku', done: cleanupDone, danger: true,
       desc: 'Drops the bucardo schema and its triggers on Heroku (and Render).', enabled: running && !!mk['cutover.done'] && !cleanupDone },
@@ -944,7 +944,8 @@ function drawTables(v) {
 const CONFIRM = {
   cutover: {
     title: 'Cut over to Render',
-    body: `<p>Run this only after writes to Heroku have stopped. The script waits for replication to catch up,
+    body: `<p>Run this only after writes to Heroku have stopped. The script requires Render to have the same
+      indexes as Heroku, waits for replication to catch up,
       requires exact row counts to match on every table, sets sequences, refreshes materialized views,
       runs ANALYZE, and stops Bucardo.</p>
       <label class="check"><input type="checkbox" required> Heroku maintenance mode is on</label>

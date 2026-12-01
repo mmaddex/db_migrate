@@ -67,14 +67,6 @@ run_one() {
   return $rc
 }
 
-invalid_indexes() {
-  psql_dst -c "
-    SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname)
-    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE NOT i.indisvalid AND n.nspname = ANY ($(schemas_sql))
-    ORDER BY 1"
-}
-
 drop_invalid() {
   local idx
   while IFS= read -r idx; do
@@ -132,17 +124,12 @@ fi
 remaining_invalid="$(invalid_indexes)"
 [ -z "$remaining_invalid" ] || die "invalid indexes remain after 3 attempts: $(printf '%s' "$remaining_invalid" | tr '\n' ' ')"
 
-index_names_sql="
-  SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname)
-  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-  JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace
-  WHERE n.nspname = ANY ($(schemas_sql)) ORDER BY 1"
-psql_src -c "$index_names_sql" >"$TMPDIR_IDX/src_idx"
-psql_dst -c "$index_names_sql" >"$TMPDIR_IDX/dst_idx"
+list_indexes psql_src >"$TMPDIR_IDX/src_idx"
+list_indexes psql_dst >"$TMPDIR_IDX/dst_idx"
 n_src="$(grep -c . "$TMPDIR_IDX/src_idx" || true)"
 n_dst="$(grep -c . "$TMPDIR_IDX/dst_idx" || true)"
-missing="$(comm -23 "$TMPDIR_IDX/src_idx" "$TMPDIR_IDX/dst_idx" | tr '\n' ' ')"
-extra="$(comm -13 "$TMPDIR_IDX/src_idx" "$TMPDIR_IDX/dst_idx" | tr '\n' ' ')"
+missing="$(LC_ALL=C comm -23 "$TMPDIR_IDX/src_idx" "$TMPDIR_IDX/dst_idx" | tr '\n' ' ')"
+extra="$(LC_ALL=C comm -13 "$TMPDIR_IDX/src_idx" "$TMPDIR_IDX/dst_idx" | tr '\n' ' ')"
 cp "$TMPDIR_IDX/src_idx" "$ARTIFACT_DIR/indexes_source.txt"
 cp "$TMPDIR_IDX/dst_idx" "$ARTIFACT_DIR/indexes_target.txt"
 [ -z "$extra" ] || warn "indexes on Render that Heroku does not have: $extra"
