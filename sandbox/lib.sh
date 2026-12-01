@@ -275,6 +275,27 @@ list_tables() {
     ORDER BY 1"
 }
 
+# Every index on a table in the configured schemas, as quoted schema.index
+# names, one per line. Sorted here rather than in SQL so two databases with
+# different collations give comm the same order. $1 is psql_src or psql_dst.
+list_indexes() {
+  "$1" -c "
+    SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = ANY ($(schemas_sql))" | LC_ALL=C sort
+}
+
+# Invalid indexes on Render in the configured schemas, left by a failed or
+# interrupted CREATE INDEX CONCURRENTLY, as quoted schema.index names.
+invalid_indexes() {
+  psql_dst -c "
+    SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname)
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE NOT i.indisvalid AND n.nspname = ANY ($(schemas_sql))
+    ORDER BY 1"
+}
+
 # SELECT of the unique indexes Bucardo uses as keys: for each table in
 # $SCHEMAS without a primary key, the index bucardo.validate_goat picks (a
 # unique index with no predicate and no expressions, the one with the fewest

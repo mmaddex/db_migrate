@@ -118,7 +118,8 @@ Give them a key by hand.
 ## 2. Copy and replicate
 
 1. **Freeze schema migrations** on the Heroku app until cutover. DDL is not
-   replicated.
+   replicated. Cut over refuses to run if the indexes differ, but checks
+   nothing else about the schema.
 2. **Load schema**, then **Start sync**. Status shows `Copying` until the
    initial copy is done, then `Copied`.
 3. **Build indexes.** It can take hours on a large database. It runs detached
@@ -185,7 +186,8 @@ migration. Each migration gets its own sandbox.
 
 3. Optional: **More actions > Snapshot sandbox**.
 4. **Cut over.** The dialog asks you to confirm the two steps above and type
-   the migration name. The step does six things:
+   the migration name. The step does seven things:
+   - checks that Render has the same indexes as Heroku, all valid;
    - waits for replication;
    - compares exact row counts on every table;
    - sets sequences;
@@ -197,7 +199,12 @@ migration. Each migration gets its own sandbox.
    - stops Bucardo.
 
    If it reports a `MISMATCH`, **do not switch the app**. Bucardo keeps
-   running. Investigate with **Exact row counts**, then run Cut over again.
+   running. For a table, investigate with **Exact row counts**. For an index,
+   a schema migration probably ran on Heroku after Load schema: on Render,
+   build each index it lists as missing with `CREATE INDEX CONCURRENTLY` and
+   the definition it shows, drop each one Heroku doesn't have, and drop and
+   rebuild each invalid one. You can turn Heroku writes back on while you do.
+   Then run Cut over again.
 5. Point the app at Render. Use the internal URL if the app runs on Render.
 6. Bring the app back up.
 

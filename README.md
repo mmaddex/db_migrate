@@ -194,7 +194,9 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
    database was unreachable as Bucardo started.
 4. **Build indexes** creates every deferred index `CONCURRENTLY` on Render
    after the copy. Getsafe measured more than 100x faster copies this way.
-5. **Cutover**, after Heroku writes stop, does six things:
+5. **Cutover**, after Heroku writes stop, does seven things:
+   - requires Render to have the same indexes as Heroku, all valid, which
+     catches a schema migration that ran on Heroku during replication;
    - waits for a sync that started after the stop;
    - requires exact row counts to match on every table;
    - sets sequences;

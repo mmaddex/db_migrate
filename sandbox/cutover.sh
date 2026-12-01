@@ -5,17 +5,18 @@
 #   cutover.sh --confirm
 #
 # Steps:
-#   1. Wait for a Bucardo sync run that started after writes stopped
+#   1. Require Render to have the same indexes as Heroku, all valid.
+#   2. Wait for a Bucardo sync run that started after writes stopped
 #      (`bucardo kick <sync> 0`, twice; see below).
-#   2. Require exact row counts to match on every table.
-#   3. Set every sequence on Render from Heroku's last_value.
-#   4. Refresh materialized views, then ANALYZE.
-#   5. If the steps logged in as the Render superuser, give everything it
+#   3. Require exact row counts to match on every table.
+#   4. Set every sequence on Render from Heroku's last_value.
+#   5. Refresh materialized views, then ANALYZE.
+#   6. If the steps logged in as the Render superuser, give everything it
 #      created to the role in RENDER_DATABASE_URL, the one the app logs in as.
-#   6. Stop Bucardo (and the watchdog).
+#   7. Stop Bucardo (and the watchdog).
 #
 # Getsafe saw ~15 minutes of "record not found" errors after switching before
-# replication had caught up; steps 1-2 exist to prevent that.
+# replication had caught up; steps 2-3 exist to prevent that.
 set -euo pipefail
 # shellcheck source=sandbox/env.sh
 . "$(dirname "$0")/env.sh"
@@ -49,9 +50,47 @@ if [ "$others" != 0 ]; then
   report "WARNING: $others other active Heroku session(s) at cutover start"
 fi
 
+# ------------------------------------------------------------- 1. indexes
+# Bucardo copies rows, not schema changes, and Build indexes compared the
+# two sides only when it ran. An index a schema migration created on Heroku
+# since then would be missing on Render; one it dropped would be left over.
+# Checked before waiting for replication, which can't change the answer, and
+# before cutover.started, so failing here leaves nothing to undo.
+log "comparing indexes on Heroku and Render"
+list_indexes psql_src >"$WORK_DIR/.idx.src"
+list_indexes psql_dst >"$WORK_DIR/.idx.dst"
+n_src="$(grep -c . "$WORK_DIR/.idx.src" || true)"
+n_dst="$(grep -c . "$WORK_DIR/.idx.dst" || true)"
+missing="$(LC_ALL=C comm -23 "$WORK_DIR/.idx.src" "$WORK_DIR/.idx.dst")"
+extra="$(LC_ALL=C comm -13 "$WORK_DIR/.idx.src" "$WORK_DIR/.idx.dst")"
+rm -f "$WORK_DIR/.idx.src" "$WORK_DIR/.idx.dst"
+invalid="$(invalid_indexes)"
+if [ -n "$missing$extra$invalid" ]; then
+  while IFS= read -r idx; do
+    [ -n "$idx" ] || continue
+    report "  MISMATCH  index $idx  on Heroku, not Render: $(psql_src -c "SELECT pg_get_indexdef($(lit "$idx")::regclass)" </dev/null)"
+  done <<EOF
+$missing
+EOF
+  while IFS= read -r idx; do
+    [ -n "$idx" ] || continue
+    report "  MISMATCH  index $idx  on Render, not Heroku"
+  done <<EOF
+$extra
+EOF
+  while IFS= read -r idx; do
+    [ -n "$idx" ] || continue
+    report "  MISMATCH  index $idx  invalid on Render"
+  done <<EOF
+$invalid
+EOF
+  die "Render's indexes don't match Heroku's (Heroku=$n_src Render=$n_dst); did a schema migration run on Heroku after Load schema? Bucardo left running, so writes to Heroku can resume while you fix it. On Render, build each index missing there with CREATE INDEX CONCURRENTLY and the definition above, drop each one Heroku doesn't have, and drop and rebuild each invalid one. Then rerun cutover.sh --confirm. Do NOT point the app at Render."
+fi
+report "indexes: all $n_src on Heroku present and valid on Render"
+
 mark_state cutover.started
 
-# ------------------------------------------------- 1. wait for replication
+# ------------------------------------------------- 2. wait for replication
 # `bucardo kick <sync> 0` blocks until the next "syncdone" notification. If
 # a run was already in progress when we kicked, that run's completion
 # satisfies the wait even though it may have started before writes stopped.
@@ -68,7 +107,7 @@ for n in 1 2; do
   esac
 done
 
-# ------------------------------------------------- 2. exact row counts
+# ------------------------------------------------- 3. exact row counts
 log "comparing exact row counts on every table"
 mismatch=0
 while IFS= read -r t; do
@@ -89,7 +128,7 @@ if [ "$mismatch" -gt 0 ]; then
   die "$mismatch table(s) differ; Bucardo left running. Investigate (status.sh --exact), then rerun cutover.sh --confirm. Do NOT point the app at Render."
 fi
 
-# ------------------------------------------------------------ 3. sequences
+# ------------------------------------------------------------ 4. sequences
 log "setting sequences on Render from Heroku"
 seq_sql="$(psql_src -c "
   SELECT format('SELECT setval(%L, %s, %s);',
@@ -109,7 +148,7 @@ if ! diff <(psql_src -c "$seq_check_sql") <(psql_dst -c "$seq_check_sql") >"$ART
 fi
 report "sequences: $(printf '%s\n' "$seq_sql" | grep -c setval || true) set and verified"
 
-# ------------------------------------------ 4. materialized views + ANALYZE
+# ------------------------------------------ 5. materialized views + ANALYZE
 mvs="$(psql_dst -c "
   SELECT quote_ident(schemaname)||'.'||quote_ident(matviewname)
   FROM pg_matviews WHERE schemaname = ANY ($(schemas_sql)) ORDER BY 1")"
@@ -143,7 +182,7 @@ psql_dst -c "SET statement_timeout = 0" -c "ANALYZE" >/dev/null 2> >(redact | gr
   || die "ANALYZE failed"
 report "ANALYZE complete"
 
-# ------------------------------------------- 5. ownership to the app role
+# ------------------------------------------- 6. ownership to the app role
 # When the steps logged in as the Render superuser (preflight switched to it
 # because the app role can't set session_replication_role), it owns every
 # schema, table, sequence, view and extension they created. Hand them to the
@@ -164,7 +203,7 @@ if render_superuser_in_use; then
   report "ownership: everything $su_role created on Render now belongs to $app_role"
 fi
 
-# ---------------------------------------------------------------- 6. stop
+# ---------------------------------------------------------------- 7. stop
 stop_watchdog
 stop_bucardo_intentionally
 mark_state cutover.done
