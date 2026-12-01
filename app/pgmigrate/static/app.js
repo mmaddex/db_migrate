@@ -693,7 +693,8 @@ const MORE_INFO = {
   },
   start_sync: {
     text: 'Reruns `start_sync.sh`, the Start sync script. It skips each step that is already done, so it starts control Postgres, '
-      + 'Bucardo (`bucardo start`) and the watchdog if they stopped. The watchdog is pg-migrate\'s, not Bucardo\'s: it restarts Bucardo when it dies. '
+      + 'Bucardo (`bucardo start`) and the watchdog if they stopped, and restarts Bucardo if it is running without the sync (it couldn\'t validate the sync while a database was unreachable). '
+      + 'The watchdog is pg-migrate\'s, not Bucardo\'s: it restarts Bucardo when it dies or runs without the sync. '
       + 'Once the initial copy has finished, Bucardo resumes replicating changes and doesn\'t copy again.',
     links: [['Bucardo: start', `${BUCARDO_CLI}#starting-bucardo`], ['add sync', 'https://bucardo.org/Bucardo/cli/add_sync'],
       ['onetimecopy', 'https://bucardo.org/Bucardo/operations/onetimecopy']],
@@ -817,7 +818,7 @@ function drawStatus(v) {
   const lr = (s.bucardo_sync && s.bucardo_sync.last_run) || null;
   parts.push(`<dl class="kv">
     <dt>Phase</dt><dd><strong>${esc(PHASES[s.phase] || s.phase)}</strong> <span class="muted">${esc(s.phase_detail)}</span></dd>
-    <dt>Processes</dt><dd class="btn-row">${proc(s.processes.bucardo, 'Bucardo')}${proc(s.processes.watchdog, 'Watchdog')}${proc(s.processes.local_postgres, 'Control DB')}</dd>
+    <dt>Processes</dt><dd class="btn-row">${proc(s.processes.bucardo, 'Bucardo')}${s.processes.sync === undefined ? '' : proc(s.processes.sync, 'Sync')}${proc(s.processes.watchdog, 'Watchdog')}${proc(s.processes.local_postgres, 'Control DB')}</dd>
     <dt>Last sync run</dt><dd>${lr ? `${esc(lr.status || '')} <span class="faint">${esc(ago(lr.ended || lr.started))}</span>` : '–'}</dd>
     <dt>Totals</dt><dd class="num">${fmtNum(s.totals.target_rows)} on Render / ${fmtNum(s.totals.source_rows)} on Heroku <span class="faint">(${s.exact_counts ? 'exact' : 'estimated'})</span></dd>
     <dt>Image</dt><dd class="mono">${esc(s.image_revision)}</dd>

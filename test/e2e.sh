@@ -18,7 +18,8 @@
 # Flow: preflight (blocked by missing grant, then by tables without a key
 # Bucardo can use) -> keys.sh add -> preflight passes -> schema -> start_sync
 # -> copy -> reset_target -> start_sync again -> copy -> build_indexes
-# (detached job) -> watchdog restart test -> writes during replication ->
+# (detached job) -> watchdog restart test -> Render outage while Bucardo
+# starts, healed by start_sync, then by the watchdog -> writes during replication ->
 # cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
 # remove_superuser (drops migration_super_user with E2E_SUPERUSER=yes).
 set -euo pipefail
@@ -344,6 +345,56 @@ for i in $(seq 1 30); do
 done
 mig grep -q 'RESTART Bucardo' /var/lib/migrate/state/watchdog.restarts || fail "restart not logged"
 pass "Bucardo restarted and logged"
+
+# Render unreachable while Bucardo starts: when the MCP loses Render it
+# restarts itself (or the watchdog starts it), the sync fails validation
+# while Render is down, and Bucardo never validates it again once Render is
+# back. The MCP stays up without the sync, and changes wait on Heroku.
+lib() { mig bash -c ". /opt/migrate/env.sh && $1"; }
+render_outage() { # render_outage: stop the target until Bucardo runs without the sync, then start it
+  "${COMPOSE[@]}" stop target >/dev/null 2>&1
+  for i in $(seq 1 90); do
+    lib bucardo_sync_missing && break
+    sleep 1
+    [ "$i" -lt 90 ] || { "${COMPOSE[@]}" start target >/dev/null 2>&1; fail "Bucardo did not lose the sync while Render was down"; }
+  done
+  "${COMPOSE[@]}" start target >/dev/null 2>&1
+  for i in $(seq 1 30); do "${COMPOSE[@]}" exec -T target pg_isready -q -h 127.0.0.1 && break; sleep 1; done
+  pass "Render was down while Bucardo started, and Bucardo runs without the sync"
+}
+wait_replicated() { # wait_replicated EXTERNAL_REF TIMEOUT_S
+  for i in $(seq 1 "$2"); do
+    [ "$(dst -c "SELECT count(*) FROM public.customers WHERE external_ref = '$1'")" = 1 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+step "Restart Bucardo / watchdog brings back a sync Bucardo lost while Render was down"
+mig bash -c '. /opt/migrate/env.sh && stop_watchdog'
+render_outage
+st="$(mig /opt/migrate/status.sh --json)"
+jq -e '.healthy == false and .processes.bucardo == true and .processes.sync == false
+       and any(.errors[]; startswith("Bucardo is running without sync migrate_test"))' >/dev/null <<<"$st" \
+  || { jq -c '{healthy, processes, errors}' <<<"$st"; fail "status.sh does not report Bucardo running without the sync"; }
+pass "status.sh: unhealthy, Bucardo running without the sync"
+src -c "INSERT INTO public.customers (email, external_ref, name) VALUES ('outage-a@example.com', 'cus_outage_a', 'Outage A')"
+! wait_replicated cus_outage_a 15 || fail "a change replicated while Bucardo had no sync; the outage didn't reproduce"
+pass "changes wait on Heroku"
+out="$(mig /opt/migrate/start_sync.sh 2>&1)" || { printf '%s\n' "$out"; fail "start_sync.sh failed"; }
+grep -q 'Bucardo is running without sync migrate_test.*restarting Bucardo' <<<"$out" || { printf '%s\n' "$out"; fail "start_sync.sh did not restart Bucardo"; }
+wait_replicated cus_outage_a 60 || fail "the change made while the sync was off never reached Render"
+mig /opt/migrate/status.sh --json | jq -e '.healthy and .processes.sync' >/dev/null || fail "status still unhealthy after start_sync.sh"
+pass "start_sync.sh restarted Bucardo, and the waiting change reached Render"
+
+step "watchdog brings back a sync Bucardo lost while Render was down"
+render_outage
+src -c "INSERT INTO public.customers (email, external_ref, name) VALUES ('outage-b@example.com', 'cus_outage_b', 'Outage B')"
+wait_replicated cus_outage_b 90 || { mig tail -n 5 /var/lib/migrate/state/watchdog.restarts; fail "the watchdog did not bring the sync back"; }
+mig grep -q 'RESTART Bucardo (it was running without sync migrate_test)' /var/lib/migrate/state/watchdog.restarts \
+  || fail "watchdog restart not logged"
+mig /opt/migrate/status.sh --json | jq -e '.healthy and .processes.sync' >/dev/null || fail "status unhealthy after the watchdog's restart"
+pass "the watchdog restarted Bucardo, and the waiting change reached Render"
 
 # ------------------------------------------- writes during replication
 step "deterministic writes during replication"

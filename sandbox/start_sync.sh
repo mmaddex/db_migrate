@@ -97,16 +97,27 @@ EOF
 
 # -------------------------------------------------------------------- start
 clear_state bucardo.stopped_intentionally
+# Running without the sync (see bucardo_sync_missing in lib.sh): only a
+# restart brings it back. Check twice, so a controller that's restarting
+# between runs isn't mistaken for a missing one.
+if bucardo_sync_missing && sleep 5 && bucardo_sync_missing; then
+  warn "Bucardo is running without sync $SYNC_NAME, which it could not validate when it started; restarting Bucardo"
+  stop_bucardo_intentionally
+  clear_state bucardo.stopped_intentionally
+fi
 if bucardo_running; then
   log "Bucardo already running (MCP pid $(bucardo_mcp_pid))"
 else
   log "starting Bucardo"
-  bucardo_cli start "started by start_sync.sh" 2>&1 | redact >&2 || die "bucardo start failed"
-  for _ in $(seq 1 30); do bucardo_running && break; sleep 1; done
-  bucardo_running || die "Bucardo did not stay up; see $LOG_DIR/log.bucardo"
+  start_bucardo "started by start_sync.sh" || die "Bucardo did not start; see $LOG_DIR/log.bucardo"
 fi
 has_state sync.started || mark_state sync.started
 
 start_watchdog
 log "watchdog running (pid $(watchdog_pid))"
+
+# Bucardo validates the sync before running it: on the first start it also
+# adds its triggers to every table, which takes a while on a large schema.
+why="$(wait_for_sync "$SYNC_START_TIMEOUT")" || die "$why"
+log "Bucardo is running sync $SYNC_NAME (controller pid $(bucardo_ctl_pid))"
 say "sync $SYNC_NAME started; poll status.sh until the phase is 'copied', then run build_indexes.sh"

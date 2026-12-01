@@ -434,6 +434,79 @@ bucardo_mcp_pid() {
 }
 bucardo_running() { pid_alive "$(bucardo_mcp_pid)"; }
 
+# Whether the MCP has finished starting. Once it has validated the syncs, it
+# names the ones it activated in its process title ("Bucardo Master Control
+# Program v5.6.0. Active syncs: a,b"). Until then it's connecting to the
+# databases and validating tables, which can take minutes on a large schema.
+bucardo_mcp_ready() {
+  local pid
+  pid="$(bucardo_mcp_pid)"
+  pid_alive "$pid" || return 1
+  tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | head -n1 | grep -q 'Active syncs:'
+}
+
+# The sync's controller (CTL). The MCP starts one for each sync it activates,
+# and it stays up between runs.
+bucardo_ctl_pid() {
+  local f="$BUCARDO_PIDDIR/bucardo.ctl.sync.$SYNC_NAME.pid"
+  [ -r "$f" ] && head -n1 "$f" | tr -dc '0-9'
+}
+bucardo_sync_running() { pid_alive "$(bucardo_ctl_pid)"; }
+
+# Bucardo is up but isn't running the sync. Bucardo 5.6.0 gets stuck like this
+# when a database is unreachable while the MCP starts, or while it restarts
+# itself after a database error: the sync fails validation, and the MCP never
+# validates it again, even once the database answers. Changes on the source
+# queue up in Bucardo's delta tables there until Bucardo restarts.
+# `bucardo reload sync` refuses an inactive sync, and `bucardo reload`
+# activates it without kicking it, so only a restart (restart_bucardo)
+# replicates what queued up.
+bucardo_sync_missing() { bucardo_running && bucardo_mcp_ready && ! bucardo_sync_running; }
+
+# Wait up to $1 seconds for Bucardo to run the sync. Fails sooner if the MCP
+# exits, or finishes starting without the sync. Prints why it failed.
+wait_for_sync() {
+  local timeout="$1" waited=0 missing=0
+  while ! bucardo_sync_running; do
+    bucardo_running || { echo "Bucardo stopped; see $LOG_DIR/log.bucardo"; return 1; }
+    # The MCP starts the controller right after it activates the sync.
+    if bucardo_mcp_ready; then missing=$((missing + 1)); else missing=0; fi
+    if [ "$missing" -gt 5 ]; then
+      echo "Bucardo started without sync $SYNC_NAME: it could not validate it (is each database reachable?). See $LOG_DIR/log.bucardo"
+      return 1
+    fi
+    [ "$waited" -lt "$timeout" ] || { echo "Bucardo is still starting after ${timeout}s; see $LOG_DIR/log.bucardo"; return 1; }
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# Start Bucardo and wait up to 30s for its MCP. Another process (the
+# watchdog, start_sync.sh) starting it at the same moment counts as success.
+start_bucardo() { # REASON
+  bucardo_cli start "$1" 2>&1 | redact >&2 || bucardo_running || return 1
+  local i=0
+  while ! bucardo_running && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+  bucardo_running
+}
+
+# Stop Bucardo, wait for it to exit, and start it again. A fresh start
+# validates the sync again and kicks it.
+restart_bucardo() { # REASON
+  stop_bucardo_intentionally
+  clear_state bucardo.stopped_intentionally
+  if bucardo_running; then
+    warn "Bucardo did not stop; not starting another"
+    return 1
+  fi
+  start_bucardo "$1"
+}
+
+# Both databases accept a connection and answer a query.
+databases_reachable() {
+  psql_src -c 'SELECT 1' </dev/null >/dev/null 2>&1 && psql_dst -c 'SELECT 1' </dev/null >/dev/null 2>&1
+}
+
 watchdog_pid() { [ -r "$STATE_DIR/watchdog.pid" ] && tr -dc '0-9' <"$STATE_DIR/watchdog.pid"; }
 watchdog_running() { pid_alive "$(watchdog_pid)"; }
 

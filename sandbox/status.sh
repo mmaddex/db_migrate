@@ -52,6 +52,9 @@ fi
 # ------------------------------------------------------------- processes
 pg_local=false; local_pg_running && pg_local=true
 bucardo=false; bucardo_running && bucardo=true
+# The sync's controller: whether Bucardo is running the sync, not only up.
+sync_running=false; bucardo_sync_running && sync_running=true
+sync_missing=false; [ "$sync_running" = false ] && bucardo_sync_missing && sync_missing=true
 watchdog=false; watchdog_running && watchdog=true
 hb_age=null
 if [ -f "$STATE_DIR/watchdog.heartbeat" ]; then
@@ -154,6 +157,10 @@ fi
 case "$phase" in
   copying|copied|indexing|replicating)
     [ "$bucardo" = true ] || { healthy=false; ERRORS+=("Bucardo is not running"); }
+    if [ "$sync_missing" = true ]; then
+      healthy=false
+      ERRORS+=("Bucardo is running without sync $SYNC_NAME: it couldn't validate the sync when it started, usually because a database was unreachable. Changes wait on Heroku until Bucardo restarts: the watchdog restarts it once both databases answer, or use Restart Bucardo / watchdog")
+    fi
     [ "$pg_local" = true ] || { healthy=false; ERRORS+=("local control Postgres is not running"); }
     [ "$watchdog" = true ] || { healthy=false; ERRORS+=("watchdog is not running; rerun start_sync.sh"); }
     ;;
@@ -188,7 +195,7 @@ restarts=""
 REPORT="$(jq -n \
   --arg at "$(ts)" --arg image "$IMAGE_REVISION" --arg sync "$SYNC_NAME" --arg schemas "$SCHEMAS" \
   --arg phase "$phase" --arg detail "$detail" --argjson healthy "$healthy" \
-  --argjson pg_local "$pg_local" --argjson bucardo "$bucardo" --argjson watchdog "$watchdog" \
+  --argjson pg_local "$pg_local" --argjson bucardo "$bucardo" --argjson sync_running "$sync_running" --argjson watchdog "$watchdog" \
   --argjson hb_age "$hb_age" --argjson otc "$otc" --argjson sync_status "$sync_status" \
   --argjson last_run "$last_run" --argjson copy "$copy_progress" --argjson idx "$index_progress" \
   --argjson invalid "$invalid_indexes" --argjson jobs "$jobs_json" --argjson markers "$markers" \
@@ -202,7 +209,7 @@ REPORT="$(jq -n \
   {
     generated_at: $at, image_revision: $image, sync_name: $sync, schemas: $schemas,
     phase: $phase, phase_detail: $detail, healthy: $healthy,
-    processes: {local_postgres: $pg_local, bucardo: $bucardo, watchdog: $watchdog, watchdog_heartbeat_age_s: $hb_age},
+    processes: {local_postgres: $pg_local, bucardo: $bucardo, sync: $sync_running, watchdog: $watchdog, watchdog_heartbeat_age_s: $hb_age},
     bucardo_sync: {onetimecopy: $otc, status: $sync_status, last_run: $last_run},
     copy_progress: $copy, index_progress: $idx, invalid_indexes: $invalid,
     markers: $markers, jobs: $jobs, exact_counts: $exact,
@@ -226,7 +233,7 @@ jq -r '
   "",
   "PHASE:    \(.phase)  (\(.phase_detail))",
   "HEALTHY:  \(.healthy)",
-  "PROCS:    local_postgres=\(.processes.local_postgres) bucardo=\(.processes.bucardo) watchdog=\(.processes.watchdog) heartbeat_age=\(.processes.watchdog_heartbeat_age_s // "-")s",
+  "PROCS:    local_postgres=\(.processes.local_postgres) bucardo=\(.processes.bucardo) sync=\(.processes.sync) watchdog=\(.processes.watchdog) heartbeat_age=\(.processes.watchdog_heartbeat_age_s // "-")s",
   "BUCARDO:  onetimecopy=\(.bucardo_sync.onetimecopy // "-") status=\(.bucardo_sync.status // "-") last_run=\(.bucardo_sync.last_run // {} | "\(.started // "-") -> \(.ended // "running") \(.status // "")")",
   (if (.copy_progress | length) > 0 then "COPYING:  " + (.copy_progress | map("\(.table) \(.tuples) rows") | join(", ")) else empty end),
   (if (.index_progress | length) > 0 then "INDEXING: " + (.index_progress | map("\(.index) \(.phase)") | join(", ")) else empty end),

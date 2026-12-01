@@ -121,6 +121,42 @@ echo "bash $BASH_VERSION"
   pid_alive "$zpid" && v=alive || v=dead
   check "pid_alive dead process" dead "$v"
 
+  # Whether Bucardo runs the sync, from a fake MCP (its title is what Bucardo
+  # sets in $0) and a fake controller. Reads /proc, so Linux only.
+  if [ -r /proc/self/cmdline ]; then
+    export BUCARDO_PIDDIR="$T/bucardo" SYNC_NAME=migrate_unit
+    mkdir -p "$BUCARDO_PIDDIR"
+    fake() { # fake TITLE PIDFILE: a process titled TITLE, its pid in PIDFILE
+      (exec -a "$1" sleep 60) & echo $! >"$BUCARDO_PIDDIR/$2"
+    }
+    state() {
+      local r=""
+      bucardo_mcp_ready && r="ready" || r="starting"
+      bucardo_sync_running && r="$r,running" || r="$r,stopped"
+      bucardo_sync_missing && r="$r,missing"
+      printf '%s' "$r"
+    }
+    fake "Bucardo Master Control Program v5.6.0." bucardo.mcp.pid
+    check "MCP validating, no controller yet" "starting,stopped" "$(state)"
+    kill "$(cat "$BUCARDO_PIDDIR/bucardo.mcp.pid")"
+    fake "Bucardo Master Control Program v5.6.0. Active syncs: " bucardo.mcp.pid
+    check "MCP started without the sync" "ready,stopped,missing" "$(state)"
+    fake "Bucardo Controller. Sync \"$SYNC_NAME\"" "bucardo.ctl.sync.$SYNC_NAME.pid"
+    check "controller running" "ready,running" "$(state)"
+    kill "$(cat "$BUCARDO_PIDDIR/bucardo.ctl.sync.$SYNC_NAME.pid")"; sleep 0.2
+    check "controller pid file left behind" "ready,stopped,missing" "$(state)"
+    check "wait_for_sync gives up once the MCP started without the sync" \
+      "Bucardo started without sync $SYNC_NAME: it could not validate it (is each database reachable?). See $LOG_DIR/log.bucardo" \
+      "$(wait_for_sync 30)"
+    kill "$(cat "$BUCARDO_PIDDIR/bucardo.mcp.pid")"; sleep 0.2
+    check "wait_for_sync when Bucardo is down" "Bucardo stopped; see $LOG_DIR/log.bucardo" "$(wait_for_sync 30)"
+    fake "Bucardo Master Control Program v5.6.0. Active syncs: $SYNC_NAME" bucardo.mcp.pid
+    fake "Bucardo Controller. Sync \"$SYNC_NAME\"" "bucardo.ctl.sync.$SYNC_NAME.pid"
+    wait_for_sync 0 >/dev/null && v=ok || v=failed
+    check "wait_for_sync with the controller up" ok "$v"
+    for f in "$BUCARDO_PIDDIR"/*.pid; do kill "$(cat "$f")" 2>/dev/null || true; done
+  fi
+
   exit $fails
 ) || fails=$?
 

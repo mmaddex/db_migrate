@@ -32,6 +32,7 @@ report() { say "$*" | tee -a "$REPORT"; }
 has_state cutover.done && { log "cutover already completed at $(state_time cutover.done)"; exit 0; }
 has_state indexes.done || die "build_indexes.sh has not completed; run it before cutover"
 bucardo_running || die "Bucardo is not running; run start_sync.sh to restart it, then retry"
+why="$(wait_for_sync 60)" || die "$why. Run start_sync.sh to restart Bucardo, then retry"
 
 report "pg-migrate cutover $(ts) image=$IMAGE_REVISION sync=$SYNC_NAME"
 report "Operator confirmed that writes to Heroku have stopped."

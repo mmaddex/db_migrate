@@ -189,7 +189,9 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
    [docs/runbook.md](docs/runbook.md#reading-render-before-cutover).
 3. **Start sync** configures one Bucardo relgroup and one sync with
    `onetimecopy=1`. Bucardo copies everything, then replicates changes. A
-   watchdog restarts Bucardo or the local Postgres if either stops.
+   watchdog restarts Bucardo or the local Postgres if either stops. It also
+   restarts Bucardo when it's running without the sync, which happens when a
+   database was unreachable as Bucardo started.
 4. **Build indexes** creates every deferred index `CONCURRENTLY` on Render
    after the copy. Getsafe measured more than 100x faster copies this way.
 5. **Cutover**, after Heroku writes stop, does six things:
