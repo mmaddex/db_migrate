@@ -4,8 +4,10 @@
 # Bucardo needs a key on every table: a primary key or, failing that, a
 # unique index (see keys.sql for the one it picks). For a table with
 # neither, this adds a surrogate key on Heroku without locking the table:
-# a bigint column with a sequence default, filled in batches, and a unique
-# index built CONCURRENTLY. Run it before schema.sh, so the column, its
+# a bigint column with a sequence default, filled in paced batches with a
+# VACUUM after each tenth of the table, and a unique index built
+# CONCURRENTLY. Heroku must run Postgres 14 or later (PG_MIN_MAJOR): the
+# batches use TID range scans. Run it before schema.sh, so the column, its
 # default and its sequence reach Render with the rest of the schema: Bucardo
 # refuses a sync whose source and target columns differ in NOT NULL or
 # DEFAULT, and copies the values from Heroku. The column carries a comment
@@ -60,6 +62,7 @@ catalog() { # catalog psql_src|psql_dst
 # report lines.
 plan() {
   local src dst dst_added='[]' nulls='{}' row t cond r add_sha='' drop_sha=''
+  SRC_MAJOR="$(server_major psql_src 2> >(redact >&2))" || die "could not read Heroku's server version"
   src="$(catalog psql_src 2> >(redact >&2))" || die "could not read Heroku's catalog"
   # Bucardo picks a unique index without checking its columns for NULLs, and a
   # row with a NULL key doesn't replicate its updates and deletes. Check the
@@ -89,6 +92,7 @@ EOF
     warn "could not read Render's catalog; the removal SQL covers the keys found on Heroku"
   fi
   jq -n --argjson src "$src" --argjson dst_added "$dst_added" --argjson nulls "$nulls" \
+    --argjson src_major "$SRC_MAJOR" --argjson min_major "$PG_MIN_MAJOR" \
     -f "$MIGRATE_HOME/keys.jq" >"$OUT/plan.tmp" || die "planning replication keys failed"
   jq -j '.add_sql' "$OUT/plan.tmp" >"$OUT/add_keys.sql"
   jq -j '.drop_sql' "$OUT/plan.tmp" >"$OUT/drop_keys.sql"
@@ -147,6 +151,9 @@ case "$cmd" in
     fi
     log "checking which tables need a replication key"
     plan >/dev/null
+    if [ "$SRC_MAJOR" -lt "$PG_MIN_MAJOR" ]; then
+      die "Heroku runs Postgres $SRC_MAJOR, and pg-migrate supports Postgres $PG_MIN_MAJOR and above: upgrade it, then run preflight again"
+    fi
     if [ ! -s "$OUT/add_keys.sql" ]; then
       say "no table needs a replication key that this script can add"
       exit 0

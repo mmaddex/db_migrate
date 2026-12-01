@@ -159,12 +159,15 @@ grep -q 'INFO:.*public.customer_tags has no primary key; Bucardo will use its un
   || { echo "$out"; fail "expected customer_tags to be keyed by its unique index"; }
 grep -q 'WARN:.*public.settings: Bucardo would use its unique index public.settings_name_idx, but some rows have NULL in (name)' <<<"$out" \
   || { echo "$out"; fail "expected the NULL-key warning for settings"; }
+grep -q 'WARN:.*adding the replication keys needs up to about [0-9.]* [kMG]B of free disk on Heroku (public.audit_log [0-9.]* [kMG]B, public.settings [0-9.]* [kMG]B)' <<<"$out" \
+  || { echo "$out"; fail "expected the free disk warning for the replication keys"; }
 pass "blocked on public.audit_log and public.settings; customer_tags keyed by its unique index"
 grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$out" && fail "preflight output leaked a password"
 pass "no secrets in output"
 plan="$(mig cat /var/lib/migrate/artifacts/keys/plan.json)"
 [ "$(jq -r '[.tables[].table] | join(",")' <<<"$plan")" = "public.audit_log,public.settings" ] || fail "plan.json tables"
 sha="$(jq -r .add_sha <<<"$plan")"
+jq -e '.disk_needed != null and all(.tables[]; .disk_needed != null)' <<<"$plan" >/dev/null || fail "plan.json has no disk estimate"
 [ "$sha" = "$(mig sha256sum /var/lib/migrate/artifacts/keys/add_keys.sql | cut -d' ' -f1)" ] || fail "add_sha does not match add_keys.sql"
 pass "plan.json and add_keys.sql written"
 
@@ -179,7 +182,10 @@ set -e
   || fail "a refused keys.sh add changed the table"
 mig /opt/migrate/keys.sh add --confirm --expect "$sha" 2>&1 | tee "${TMPDIR:-/tmp}/pgm-keys.txt" | grep -E '^(=== |CREATE UNIQUE INDEX|psql:.*NOTICE)' || true
 for want in 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS audit_log_mig_id_key ON public.audit_log (mig_id);' \
+            "CALL pg_temp.pgm_fill_pages('public.audit_log', 'mig_id', 'public.audit_log_mig_id_seq', 0, " \
+            'VACUUM public.audit_log' \
             "NOTICE:  public.audit_log: 500 row(s) filled" "NOTICE:  public.settings: 51 row(s) filled" \
+            "NOTICE:  public.audit_log: 0 row(s) the app updated during the backfill, now filled too" \
             '=== Heroku: done' 'replication keys added to: public.audit_log, public.settings'; do
   grep -qF "$want" "${TMPDIR:-/tmp}/pgm-keys.txt" || fail "keys.sh add output lacks: $want"
 done

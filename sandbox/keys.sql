@@ -36,6 +36,8 @@ SELECT json_build_object(
         pg_has_role(c.relowner, 'USAGE') AND has_schema_privilege(n.oid, 'CREATE') AS owner_ok,
         greatest(c.reltuples, 0)::bigint AS rows,
         pg_size_pretty(pg_total_relation_size(c.oid)) AS size,
+        pg_relation_size(c.oid) AS heap_bytes,
+        pg_indexes_size(c.oid) AS index_bytes,
         -- Row triggers that the backfill's UPDATE would fire.
         (SELECT coalesce(json_agg(quote_ident(tg.tgname) ORDER BY tg.tgname), '[]')
          FROM pg_trigger tg
@@ -46,6 +48,7 @@ SELECT json_build_object(
         k.key,
         nm.marked,
         quote_ident(nm.col) AS col,
+        quote_literal(nm.col) AS col_lit,
         nm.seq_q AS seq,
         quote_literal(nm.seq_q) AS seq_lit,
         quote_ident(nm.idx) AS idx,

@@ -451,7 +451,8 @@ function keysTableList(tables) {
           <span class="mono">${esc(t.update_triggers.join(', '))}</span> for each row. Check they don't change data.`);
       }
     }
-    const size = [t.rows ? `~${fmtNum(t.rows)} rows` : '', t.size || ''].filter(Boolean).join(', ');
+    const size = [t.rows ? `~${fmtNum(t.rows)} rows` : '', t.size || '',
+      t.disk_needed ? `needs up to ${t.disk_needed} free` : ''].filter(Boolean).join(', ');
     return `<li><span class="mono">${esc(t.table)}</span>: ${esc(t.reason)}${size ? ` <span class="faint">(${esc(size)})</span>` : ''}
       ${notes.map((n) => `<div class="notice warn">${n}</div>`).join('')}</li>`;
   }).join('')}</ul>`;
@@ -493,8 +494,11 @@ function keysSteps(v, running, cleanupDone) {
         none it can use:`;
       out.add.body = keysTableList(need) + (auto.length ? `
         <p class="step-desc">The SQL gives ${auto.length === 1 ? 'it' : 'each'} a key without locking the table: a <code>bigint</code> column
-          <code>${esc(col)}</code> with a sequence default, filled in batches of 100 pages, and a unique index built with
+          <code>${esc(col)}</code> with a sequence default, filled in batches of 100 pages that pause as long as each batch
+          took, with a <code>VACUUM</code> after each tenth of the table, and a unique index built with
           <code>CREATE INDEX CONCURRENTLY</code>. Load schema then copies the column, its default and the index to Render.</p>
+        ${kp.disk_needed ? `<div class="notice warn">Heroku needs up to about ${esc(kp.disk_needed)} of free disk for this,
+          plus room for the WAL it writes. Check the Heroku plan's disk headroom first.</div>` : ''}
         ${sqlBlock('add_keys', 'SQL for Heroku', kp.add_sql)}
         <p class="hint">Paste it into <code>heroku pg:psql -a &lt;app&gt;</code> and run preflight again, or let this app run it
           with the migration's Heroku credentials: each statement and its result appear under Activity, then preflight

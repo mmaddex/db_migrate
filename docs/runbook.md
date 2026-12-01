@@ -48,19 +48,30 @@ a surrogate key without locking it:
   added with no default, so the table isn't rewritten;
 - a sequence default for new rows, set as its own statement;
 - a backfill of the existing rows: one pass over the table's pages, 100 per
-  transaction, then the rows the app updated meanwhile;
-- a unique index built with `CREATE INDEX CONCURRENTLY`, then `VACUUM
-  (ANALYZE)` for the dead rows the backfill leaves behind.
+  transaction. After each batch it pauses as long as the batch took, so it
+  writes rows and WAL at about half the rate it could. It works through a
+  tenth of the table at a time (at least 10,000 pages) and runs `VACUUM`
+  after each part, so the next part reuses the space of the old row
+  versions instead of growing the table;
+- a unique index built with `CREATE INDEX CONCURRENTLY`;
+- the rows the app updated during the backfill, found through that index.
+  Their new versions can land in pages the pass already covered.
 
 The `ALTER TABLE` statements run with a 5-second `lock_timeout`, so they
-don't queue other queries behind a long transaction. The column gets a
+don't queue other queries behind a long transaction. `VACUUM` and `ANALYZE`
+are paced like autovacuum (`vacuum_cost_delay = 2ms`). The column gets a
 comment, so pg-migrate can find it again later.
+
+The backfill needs Postgres 14 or later on Heroku: its batches use TID range
+scans, and on 13 each batch would read the whole table. pg-migrate supports
+Postgres 14 and above on both sides, and preflight blocks older versions.
 
 Run the SQL one of two ways:
 
-- **Copy SQL** and run it in `heroku pg:psql -a <app>`. Use psql, not a
-  client that wraps statements in a transaction: the backfill and
-  `CREATE INDEX CONCURRENTLY` commit as they go. Then run preflight again.
+- **Copy SQL** and run it in `heroku pg:psql -a <app>`. Use psql, not
+  another client: the SQL uses psql's `\gexec`, and the backfill and
+  `CREATE INDEX CONCURRENTLY` commit as they go, so it can't run inside a
+  transaction. Then run preflight again.
 - **Run it for me** runs it on Heroku with the migration's credentials. The
   dialog shows the SQL. The app runs only that SQL: if Heroku changed since
   preflight, the step stops and asks for a fresh preflight. Activity shows
@@ -76,13 +87,25 @@ the values from Heroku.
 
 Before you run it:
 
+- **Disk.** Check the Heroku plan's disk headroom. Preflight and the step
+  show how much free disk each table needs, at most: about a fifth of the
+  table (at least 80 MB, at most the table itself), as much again as its
+  indexes, and about 30 bytes a row for the new index. In a test, a 361 MB
+  table with a 20 MB index and 3 million rows grew by 183 MB, against an
+  estimate of 220 MB. A long-running transaction on Heroku stops `VACUUM`
+  from freeing old row versions, and then the table can grow by up to its
+  own size, so avoid running the backfill alongside one.
 - **Large tables.** The backfill writes every row once. That's a lot of WAL,
-  and Heroku followers lag while it runs.
+  about four times the table's size in the same test, and Heroku followers
+  lag while it runs. The pauses halve the rate, so the backfill takes about
+  twice as long as it would flat out.
 - **Triggers.** The step warns about a table with `UPDATE` triggers: the
   backfill fires them once per row. Check that they don't change data, such
   as an `updated_at` column.
 - **Ownership.** Run it for me needs the Heroku role to own the table. If it
-  doesn't, the table's owner runs the SQL.
+  doesn't, the table's owner runs the SQL. The SQL creates two temporary
+  procedures for the backfill, so the role also needs the `TEMP` privilege,
+  which every role has unless someone revoked it.
 - **The app.** The new column shows up in `SELECT *`. Code that maps columns
   by position, and exports or `COPY` jobs that expect a fixed set of
   columns, see an extra field until you remove it. `INSERT INTO t VALUES

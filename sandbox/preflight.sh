@@ -106,6 +106,10 @@ src_ver="$(psql_src -c 'SHOW server_version_num')"
 dst_ver="$(psql_dst -c 'SHOW server_version_num')"
 src_major=$((src_ver / 10000)); dst_major=$((dst_ver / 10000))
 info "Heroku Postgres $(psql_src -c 'SHOW server_version'), Render Postgres $(psql_dst -c 'SHOW server_version'); client tools in this image: $PG_CLIENT_MAJORS"
+[ "$src_major" -ge "$PG_MIN_MAJOR" ] \
+  || blocker "Heroku runs Postgres $src_major, and pg-migrate supports Postgres $PG_MIN_MAJOR and above. Upgrade it first"
+[ "$dst_major" -ge "$PG_MIN_MAJOR" ] \
+  || blocker "Render runs Postgres $dst_major, and pg-migrate supports Postgres $PG_MIN_MAJOR and above. Create the Render database with $PG_MIN_MAJOR or later"
 # shellcheck disable=SC2086  # PG_CLIENT_MAJORS is a space-separated list
 if ! client_major="$(pick_client_major "$src_major" "$dst_major" $PG_CLIENT_MAJORS)"; then
   blocker "no client tools in this image can dump Heroku's Postgres $src_major (it has $PG_CLIENT_MAJORS); rebuild the image with $src_major in PG_CLIENT_MAJORS"
@@ -120,7 +124,7 @@ else
   fi
   # shellcheck disable=SC2086
   oldest="$(printf '%s\n' $PG_CLIENT_MAJORS | sort -n | head -n1)"
-  [ "$src_major" -ge "$oldest" ] \
+  [ "$src_major" -ge "$oldest" ] || [ "$src_major" -lt "$PG_MIN_MAJOR" ] \
     || warning "Heroku's Postgres $src_major is older than any client tools in this image ($PG_CLIENT_MAJORS); pg_dump $client_major can read it, but this combination is untested"
 fi
 

@@ -268,6 +268,10 @@ bucardo_key_indexes_sql() {
 
 # ----------------------------------------------------------- client tools --
 
+# The oldest Postgres major pg-migrate supports, on either side. keys.sh's
+# backfill needs 14's TID range scans: on 13 each batch reads the whole table.
+export PG_MIN_MAJOR=14
+
 # Major version of a server. $1 is psql_src or psql_dst.
 server_major() {
   local v

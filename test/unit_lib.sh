@@ -135,5 +135,54 @@ echo "bash $BASH_VERSION"
   exit $fails
 ) || fails=$?
 
+# keys.jq: the replication key plan, from catalog facts as keys.sql gives
+# them (test/e2e.sh runs the SQL itself against each Postgres major).
+(
+  fails=0
+  table() { # table HEAP_BYTES INDEX_BYTES ROWS
+    jq -n --argjson h "$1" --argjson i "$2" --argjson r "$3" '{
+      table: "public.audit_log", table_lit: "'"'"'public.audit_log'"'"'", manual: null, owner_ok: true,
+      rows: $r, size: "1 GB", heap_bytes: $h, index_bytes: $i, update_triggers: [], key: null, marked: false,
+      col: "mig_id", col_lit: "'"'"'mig_id'"'"'", seq: "public.audit_log_mig_id_seq",
+      seq_lit: "'"'"'public.audit_log_mig_id_seq'"'"'", idx: "audit_log_mig_id_key",
+      idx_q: "public.audit_log_mig_id_key", idx_state: null}'
+  }
+  keys_plan() { # keys_plan SRC_MAJOR TABLE_JSON
+    jq -n --argjson src "{\"tables\": [$2], \"added\": []}" --argjson dst_added '[]' --argjson nulls '{}' \
+      --argjson src_major "$1" --argjson min_major 14 -f "$ROOT/sandbox/keys.jq"
+  }
+  big="$(table 1073741824 104857600 10000000)"
+  p16="$(keys_plan 16 "$big")"
+  sql="$(jq -r .add_sql <<<"$p16")"
+  for want in "SET vacuum_cost_delay = '2ms';" 'CREATE OR REPLACE PROCEDURE pg_temp.pgm_fill_pages(tbl regclass, col name, seq regclass,' \
+              "SELECT format('CALL pg_temp.pgm_fill_pages(%L, %L, %L, %s, %s, %s)'," \
+              "       format('VACUUM %s', 'public.audit_log')" '\gexec' \
+              'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS audit_log_mig_id_key ON public.audit_log (mig_id);' \
+              "CALL pg_temp.pgm_fill_rest('public.audit_log', 'mig_id', 'public.audit_log_mig_id_seq');"; do
+    grep -qxF -- "$want" <<<"$sql" && v=yes || v=no
+    check "keys add SQL has: $want" yes "$v"
+  done
+  grep -q 'DO \$pgm\$\|LIMIT 10000' <<<"$sql" && v=yes || v=no
+  check "keys add SQL has no full-table cleanup loop" no "$v"
+  # a tenth of 1 GiB (above the 10000-page minimum) twice, the indexes again, 30 bytes x 10M rows
+  check "keys disk estimate" "591 MB" "$(jq -r .disk_needed <<<"$p16")"
+  check "keys disk estimate per table" "591 MB" "$(jq -r '.tables[0].disk_needed' <<<"$p16")"
+  jq -e '.report[] | select(.level == "WARN" and (.text | startswith("adding the replication keys needs up to about 591 MB of free disk on Heroku (public.audit_log 591 MB)")))' <<<"$p16" >/dev/null && v=yes || v=no
+  check "keys disk warning" yes "$v"
+  check "keys small table estimate" "58 kB" "$(keys_plan 16 "$(table 24576 16384 500)" | jq -r .disk_needed)"
+  check "keys add SQL doesn't depend on the table's size" "$sql" \
+    "$(keys_plan 16 "$(table 2147483648 1 77)" | jq -r .add_sql)"
+
+  p13="$(keys_plan 13 "$big")"
+  check "keys: no SQL on Postgres 13" "" "$(jq -r .add_sql <<<"$p13")"
+  check "keys: no disk estimate on Postgres 13" null "$(jq -r .disk_needed <<<"$p13")"
+  check "keys: Postgres 13 blocker" \
+    "BLOCKER tables without a primary key (Bucardo cannot replicate them): public.audit_log. Heroku runs Postgres 13, and pg-migrate supports Postgres 14 and above: upgrade it, then run preflight again" \
+    "$(jq -r '[.report[] | "\(.level) \(.text)"] | join("\n")' <<<"$p13")"
+  check "keys: Postgres 13 reason on the table" \
+    "Heroku runs Postgres 13, and pg-migrate supports Postgres 14 and above" "$(jq -r '.tables[0].manual' <<<"$p13")"
+  exit $fails
+) || fails=$((fails + $?))
+
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi
 echo "all unit tests passed"

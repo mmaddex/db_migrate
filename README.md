@@ -138,12 +138,15 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
 1. **Preflight** checks both databases read-only. It blocks on missing
    trigger-disable permission (`SET session_replication_role`), tables
    without a key Bucardo can use, missing extensions, unreachable databases,
-   or a source newer than the image's client tools.
+   a database older than Postgres 14 (pg-migrate supports 14 and above), or
+   a source newer than the image's client tools.
    - **Replication keys.** A table needs a primary key, or a unique index
      without a predicate or expressions whose columns hold no NULLs. For the
      others, `keys.sh` writes SQL that adds a surrogate key without locking
-     the table. The runbook shows it to copy into `heroku pg:psql`, or runs
-     it, and later removes the key the same way. See
+     the table, filled in paced batches with a `VACUUM` after each tenth of
+     the table, and reports how much free disk it needs on Heroku. The
+     runbook shows it to copy into `heroku pg:psql`, or runs it, and later
+     removes the key the same way. See
      [docs/runbook.md](docs/runbook.md#replication-keys).
    - **Render superuser.** Render's default database user can't set
      `session_replication_role`. Preflight then creates `migration_super_user`

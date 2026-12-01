@@ -3,13 +3,32 @@
 # (on Heroku and Render), and preflight report lines.
 #
 #   jq -n --argjson src <keys.sql on Heroku> --argjson dst_added <.added on Render>
-#         --argjson nulls <{table: "t"|"f"|"timeout"|"error"}> -f keys.jq
+#         --argjson nulls <{table: "t"|"f"|"timeout"|"error"}>
+#         --argjson src_major <Heroku's major> --argjson min_major <PG_MIN_MAJOR> -f keys.jq
 #
 # Identifiers and literals in the input are already quoted by Postgres.
 # Nothing volatile (row counts, sizes) goes into the SQL text: keys.sh
 # compares its hash with the one the runbook showed before running it.
 
 def cols: "(" + (.columns | join(", ")) + ")";
+
+# Free disk the backfill can take on Heroku, in bytes, for a table from
+# keys.sql: the part filled before the first VACUUM (a tenth of the table, at
+# least 10000 pages), whose new row versions go to the end of the table; a
+# tenth more for rows the app writes meanwhile; as much again as the existing
+# indexes, which get an entry for every new row version and don't shrink
+# after VACUUM; and about 30 bytes a row for the new unique index. WAL comes
+# on top. Measured: a 361 MB table with a 20 MB index and 3M rows took 183 MB;
+# this says 220 MB.
+def disk_needed:
+  ([.heap_bytes, ([.heap_bytes / 10, 10000 * 8192] | max)] | min)
+  + .heap_bytes / 10 + .index_bytes + .rows * 30
+  | floor;
+
+def pretty:
+  if . >= 1073741824 then "\(. / 1073741824 * 10 | round / 10) GB"
+  elif . >= 1048576 then "\(. / 1048576 | round) MB"
+  else "\(. / 1024 | ceil) kB" end;
 
 # Why a table needs a key, or null when Bucardo can use the one it has.
 def need($nulls):
@@ -25,6 +44,84 @@ def need($nulls):
        else "Bucardo would use its unique index \($k.index), but some rows have NULL in \($k | cols)" end)
     else null end;
 
+# The two procedures the backfill calls, written once before the first table.
+# They live in the session's temporary schema, so they go when it ends.
+def procedures:
+  [ "-- The backfill's procedures. They live in this session's temporary schema and",
+    "-- go when it ends.",
+    "--",
+    "-- pgm_fill_pages fills col on the rows in pages first_page to last_page - 1 of",
+    "-- tbl, 100 pages per transaction. After each batch it pauses as long as the",
+    "-- batch took (at most a second), so it writes rows and WAL at about half the",
+    "-- rate it could, and leaves the rest of the I/O to the app.",
+    "CREATE OR REPLACE PROCEDURE pg_temp.pgm_fill_pages(tbl regclass, col name, seq regclass,",
+    "                                                   first_page bigint, last_page bigint, total_pages bigint)",
+    "LANGUAGE plpgsql AS $pgm$",
+    "DECLARE",
+    "  tname    text := (SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c",
+    "                    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = tbl);",
+    "  fill_sql text := format('UPDATE %1$s SET %2$I = nextval(%3$L::regclass)'",
+    "                          ' WHERE ctid >= $1 AND ctid < $2 AND %2$I IS NULL', tname, col, seq);",
+    "  page     bigint := first_page;",
+    "  upto     bigint;",
+    "  n        bigint;",
+    "  filled   bigint := 0;",
+    "  started  timestamptz;",
+    "  reported timestamptz := clock_timestamp();",
+    "BEGIN",
+    "  WHILE page < last_page LOOP",
+    "    started := clock_timestamp();",
+    "    upto := least(page + 100, last_page);",
+    "    EXECUTE fill_sql USING format('(%s,0)', page)::tid, format('(%s,0)', upto)::tid;",
+    "    GET DIAGNOSTICS n = ROW_COUNT;",
+    "    filled := filled + n;",
+    "    page := upto;",
+    "    COMMIT;",
+    "    PERFORM pg_sleep(least(extract(epoch FROM clock_timestamp() - started), 1));",
+    "    IF clock_timestamp() - reported > interval '10 seconds' THEN",
+    "      RAISE NOTICE '%: % of % pages done', tname, page, total_pages;",
+    "      reported := clock_timestamp();",
+    "    END IF;",
+    "  END LOOP;",
+    "  RAISE NOTICE '%: % row(s) filled, % of % pages done', tname, filled, page, total_pages;",
+    "END",
+    "$pgm$;",
+    "",
+    "-- pgm_fill_rest fills col on the rows the app updated while pgm_fill_pages ran:",
+    "-- their new versions can land in pages it had already passed. It finds them",
+    "-- through the unique index on col (a B-tree index keeps NULLs), 1000 per",
+    "-- transaction, so it doesn't read the whole table again.",
+    "CREATE OR REPLACE PROCEDURE pg_temp.pgm_fill_rest(tbl regclass, col name, seq regclass)",
+    "LANGUAGE plpgsql AS $pgm$",
+    "DECLARE",
+    "  tname    text := (SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c",
+    "                    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = tbl);",
+    "  fill_sql text := format('UPDATE %1$s SET %2$I = nextval(%3$L::regclass) WHERE %2$I IS NULL'",
+    "                          ' AND ctid = ANY (ARRAY(SELECT ctid FROM %1$s WHERE %2$I IS NULL LIMIT 1000))',",
+    "                          tname, col, seq);",
+    "  left_sql text := format('SELECT EXISTS (SELECT 1 FROM %1$s WHERE %2$I IS NULL)', tname, col);",
+    "  n        bigint;",
+    "  more     boolean;",
+    "  filled   bigint := 0;",
+    "BEGIN",
+    "  LOOP",
+    "    EXECUTE fill_sql;",
+    "    GET DIAGNOSTICS n = ROW_COUNT;",
+    "    filled := filled + n;",
+    "    COMMIT;",
+    "    IF n = 0 THEN",
+    "      -- None left, or the app updated the ones found before this UPDATE got",
+    "      -- to them: check before stopping.",
+    "      EXECUTE left_sql INTO more;",
+    "      EXIT WHEN NOT more;",
+    "      PERFORM pg_sleep(0.1);",
+    "    END IF;",
+    "  END LOOP;",
+    "  RAISE NOTICE '%: % row(s) the app updated during the backfill, now filled too', tname, filled;",
+    "END",
+    "$pgm$;" ]
+  | join("\n");
+
 def add_one($i; $n):
   . as $t
   | [ "-- \($i)/\($n) \($t.table): \($t.reason)",
@@ -35,47 +132,27 @@ def add_one($i; $n):
       "ALTER SEQUENCE \($t.seq) OWNED BY \($t.table).\($t.col);",
       "COMMENT ON COLUMN \($t.table).\($t.col) IS 'pg-migrate replication key: lets Bucardo replicate this table. Safe to drop once the migration is done.';",
       "RESET lock_timeout;",
-      "DO $pgm$",
-      "DECLARE",
-      "  -- Fill \($t.col) on existing rows: one pass over the table's pages, 100 per",
-      "  -- transaction. New rows get it from the column default.",
-      "  pages    bigint := pg_relation_size(\($t.table_lit)) / current_setting('block_size')::bigint;",
-      "  page     bigint := 0;",
-      "  n        bigint;",
-      "  filled   bigint := 0;",
-      "  reported timestamptz := clock_timestamp();",
-      "BEGIN",
-      "  WHILE page < pages LOOP",
-      "    UPDATE \($t.table) SET \($t.col) = nextval(\($t.seq_lit)::regclass)",
-      "     WHERE ctid >= format('(%s,0)', page)::tid AND ctid < format('(%s,0)', page + 100)::tid",
-      "       AND \($t.col) IS NULL;",
-      "    GET DIAGNOSTICS n = ROW_COUNT;",
-      "    filled := filled + n;",
-      "    page := page + 100;",
-      "    COMMIT;",
-      "    IF clock_timestamp() - reported > interval '10 seconds' THEN",
-      "      RAISE NOTICE '%: % of % pages, % rows filled', \($t.table_lit), least(page, pages), pages, filled;",
-      "      reported := clock_timestamp();",
-      "    END IF;",
-      "  END LOOP;",
-      "  -- Rows the app updated meanwhile can land behind the pass: fill those too.",
-      "  LOOP",
-      "    UPDATE \($t.table) SET \($t.col) = nextval(\($t.seq_lit)::regclass)",
-      "     WHERE ctid IN (SELECT ctid FROM \($t.table) WHERE \($t.col) IS NULL LIMIT 10000);",
-      "    GET DIAGNOSTICS n = ROW_COUNT;",
-      "    EXIT WHEN n = 0;",
-      "    filled := filled + n;",
-      "    COMMIT;",
-      "  END LOOP;",
-      "  RAISE NOTICE '%: % row(s) filled', \($t.table_lit), filled;",
-      "END",
-      "$pgm$;" ]
+      "-- Fill \($t.col) on the existing rows (new rows get it from the default), a tenth",
+      "-- of the table at a time and at least 10000 pages. VACUUM after each part frees",
+      "-- the old row versions, so the next part reuses their space instead of",
+      "-- growing the table. \\gexec runs each CALL and VACUUM this query returns.",
+      "SELECT format('CALL pg_temp.pgm_fill_pages(%L, %L, %L, %s, %s, %s)',",
+      "              \($t.table_lit), \($t.col_lit), \($t.seq_lit),",
+      "              first_page, least(first_page + step, pages), pages),",
+      "       format('VACUUM %s', \($t.table_lit))",
+      "  FROM (SELECT pages, greatest(10000, ceil(pages / 10.0)::bigint) AS step",
+      "          FROM (SELECT pg_relation_size(\($t.table_lit)) / current_setting('block_size')::bigint AS pages) s) p,",
+      "       generate_series(0, pages - 1, step) first_page",
+      " ORDER BY first_page",
+      "\\gexec" ]
     + (if $t.idx_state == "invalid" then
          ["-- An earlier CREATE INDEX CONCURRENTLY failed and left this index invalid.",
           "DROP INDEX CONCURRENTLY IF EXISTS \($t.idx_q);"]
        else [] end)
     + [ "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \($t.idx) ON \($t.table) (\($t.col));",
-        "VACUUM (ANALYZE) \($t.table);" ]
+        "-- Fresh statistics, so pgm_fill_rest's lookups use the new index.",
+        "ANALYZE \($t.table);",
+        "CALL pg_temp.pgm_fill_rest(\($t.table_lit), \($t.col_lit), \($t.seq_lit));" ]
   | join("\n");
 
 def drop_one:
@@ -86,28 +163,39 @@ def drop_one:
       "RESET lock_timeout;" ]
   | join("\n");
 
-($src.tables | map(. + {reason: need($nulls)})) as $tables
+# On a Heroku older than min_major no table gets SQL: the backfill's batches
+# need TID range scans (Postgres 14), and pg-migrate supports 14 and above.
+($src_major < $min_major) as $too_old
+| "Heroku runs Postgres \($src_major), and pg-migrate supports Postgres \($min_major) and above" as $too_old_text
+| ($src.tables | map(. + {reason: need($nulls)}
+                     | if $too_old and .reason != null and .manual == null then .manual = $too_old_text else . end)) as $tables
 | [ $tables[] | select(.reason != null) ] as $needs
-| [ $needs[] | select(.manual == null) ] as $auto
+| [ $needs[] | select(.manual == null) | . + {disk_needed: disk_needed} ] as $auto
 | [ $needs[] | select(.manual != null) ] as $manual
 | [ $tables[] | select(.reason == null and .key != null) ] as $keyed
 | ([ $src.added[], $dst_added[] ]
    | group_by([.table, .col])
    | map(.[0] + {indexes: ([ .[].indexes[] ] | unique)})) as $added
+| ([ $auto[].disk_needed ] | add) as $disk_needed
 | {
     tables: [ $needs[] | {table, reason, manual, owner_ok, rows, size, update_triggers,
-                          col, sequence: .seq, index: .idx_q} ],
+                          col, sequence: .seq, index: .idx_q,
+                          disk_needed: (if .manual == null then (disk_needed | pretty) else null end)} ],
+    disk_needed: (if $disk_needed == null then null else $disk_needed | pretty end),
     keyed: [ $keyed[] | {table, index: .key.index, columns: .key.columns, nullable: .key.nullable,
                          added: .key.marked, nulls: $nulls[.table]} ],
     added: $added,
     add_sql: (if $auto == [] then "" else
       ([ "-- pg-migrate: add a replication key to each table Bucardo can't replicate yet:",
-         "-- a bigint column, filled in batches, with a unique index built without",
-         "-- locking the table. Run it on Heroku with psql (heroku pg:psql -a <app>),",
-         "-- not inside a transaction: the backfill and CREATE INDEX CONCURRENTLY commit",
-         "-- as they go. Safe to run again. Then run preflight again.",
-         "SET statement_timeout = 0;" ] | join("\n"))
-      + "\n\n"
+         "-- a bigint column, filled in paced batches, with a unique index built without",
+         "-- locking the table. Run it on Heroku with psql (heroku pg:psql -a <app>):",
+         "-- it uses psql's \\gexec, and the backfill and CREATE INDEX CONCURRENTLY",
+         "-- commit as they go, so it can't run inside a transaction. Safe to run again.",
+         "-- Then run preflight again.",
+         "SET statement_timeout = 0;",
+         "-- Pace this session's VACUUM and ANALYZE like autovacuum's, not flat out.",
+         "SET vacuum_cost_delay = '2ms';" ] | join("\n"))
+      + "\n\n" + procedures + "\n\n"
       + ([ $auto | length as $n | to_entries[] | (.key + 1) as $i | .value | add_one($i; $n) ] | join("\n\n"))
       + "\n"
       end),
@@ -128,7 +216,8 @@ def drop_one:
          [{level: "BLOCKER",
            text: ("tables without a primary key (Bucardo cannot replicate them): "
                   + ([ $needs[].table ] | join(", ")) + ". "
-                  + (if $manual == [] then "The runbook's Replication keys step has SQL that adds one to each"
+                  + (if $too_old then $too_old_text + ": upgrade it, then run preflight again"
+                     elif $manual == [] then "The runbook's Replication keys step has SQL that adds one to each"
                      elif $auto == [] then "Add a primary key or unique index by hand (see the warnings)"
                      else "The runbook's Replication keys step has SQL that adds one to each except "
                        + ([ $manual[].table ] | join(", ")) + ", which need one added by hand (see the warnings)"
@@ -136,7 +225,13 @@ def drop_one:
        end)
       + [ $needs[] | select(.reason != "no primary key or unique index")
           | {level: "WARN", text: "\(.table): \(.reason)"} ]
-      + [ $manual[] | {level: "WARN", text: "\(.table): no SQL generated, because \(.manual)"} ]
+      + [ $manual[] | select(.manual != $too_old_text)
+          | {level: "WARN", text: "\(.table): no SQL generated, because \(.manual)"} ]
+      + (if $disk_needed == null then [] else
+          [{level: "WARN", text: ("adding the replication keys needs up to about \($disk_needed | pretty) of free disk on Heroku ("
+              + ([ $auto[] | "\(.table) \(.disk_needed | pretty)" ] | join(", "))
+              + "), plus room for the WAL it writes. Check the Heroku plan's disk headroom first")}]
+         end)
       + [ $auto[] | select(.owner_ok | not)
           | {level: "WARN", text: "\(.table): the Heroku role doesn't own it or can't create objects in its schema, so its owner must run the SQL"} ]
       + [ $auto[] | select(.update_triggers != [])
