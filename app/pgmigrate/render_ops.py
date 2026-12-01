@@ -7,10 +7,13 @@ Docker-backed implementation with the same methods (tests/docker_ops.py).
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import Protocol
 
 from .config import parse_network_policy
+
+log = logging.getLogger("pgmigrate.render")
 
 
 @dataclass
@@ -90,35 +93,82 @@ def _sandbox_dict(sb) -> dict:
 
 
 class SdkOps:
-    """RenderOps over the Render Python SDK (async client)."""
+    """RenderOps over the Render Python SDK (async client).
 
-    def __init__(self, api_key: str, workspace_id: str):
+    service_id is this app's own service (Render sets RENDER_SERVICE_ID). Its
+    project environment is where the sandbox groups go, since render.yaml
+    can't declare sandboxes; without one they're in no project."""
+
+    def __init__(self, api_key: str, workspace_id: str, service_id: str = ""):
         from render import RenderAsync
 
         self._render = RenderAsync(token=api_key, owner_id=workspace_id)
         self.sb = self._render.sandboxes
         self.workspace_id = workspace_id
+        self.service_id = service_id
         self._groups: dict[str, str] = {}
+        self._environment_id: str | None = None
+        self._environment_known = False
+
+    async def environment_id(self) -> str | None:
+        """The environment of this app's service, if it's in one in the
+        sandboxes' workspace. If the API refuses the lookup (say the key is
+        for another workspace), the groups stay where they are rather than
+        failing the step."""
+        if self._environment_known:
+            return self._environment_id
+        env = None
+        if self.service_id:
+            from render.public_api.api.services import retrieve_service
+
+            resp = await retrieve_service.asyncio_detailed(self.service_id, client=self.sb.client)
+            svc = resp.parsed if resp.status_code == 200 else None
+            if svc is None:
+                log.warning("couldn't look up service %s (HTTP %s), so sandbox groups won't be put in its "
+                            "environment", self.service_id, resp.status_code)
+                return None  # try again next time
+            env_id = getattr(svc, "environment_id", None)
+            if getattr(svc, "owner_id", None) == self.workspace_id and isinstance(env_id, str) and env_id:
+                env = env_id
+        self._environment_id, self._environment_known = env, True
+        return env
 
     async def ensure_group(self, name: str) -> str:
+        """The ID of the sandbox group with this name, created if missing.
+        The group is put in this service's environment, moved there if
+        it's elsewhere."""
         if name in self._groups:
             return self._groups[name]
+        env = await self.environment_id()
         cursor = None
         while True:
             page = await self.sb.list_groups(cursor=cursor, limit=100)
             for g in page.groups:
                 if g.name == name:
+                    if env and g.environment_id != env:
+                        await self._move_group(g, env)
                     self._groups[name] = g.id
                     return g.id
             cursor = page.next_cursor
             if not cursor:
                 break
-        g = await self.sb.create_group(name)
+        g = await self.sb.create_group(name, environment_id=env)
         self._groups[name] = g.id
         return g.id
 
+    async def _move_group(self, group, environment_id: str) -> None:
+        from render.client.errors import RenderError
+
+        try:
+            await self.sb.set_group_environment(group.id, environment_id)
+        except RenderError as e:
+            log.warning("couldn't move sandbox group %s (%s) to environment %s: %s",
+                        group.name, group.id, environment_id, e)
+        else:
+            log.info("moved sandbox group %s (%s) to environment %s", group.name, group.id, environment_id)
+
     async def get_credential(self, group_id: str, credential_id: str) -> dict | None:
-        from render.experimental.sandbox import CredentialNotFoundError
+        from render.sandbox import CredentialNotFoundError
 
         try:
             c = await self.sb.credentials.from_id(sandbox_group_id=group_id, credential_id=credential_id)
@@ -132,7 +182,7 @@ class SdkOps:
 
     async def put_credential(self, group_id, credential_id, *, domain, value, paths, injection_type, exists) -> dict:
         from render.client.errors import ClientError
-        from render.experimental.sandbox import CredentialInjection
+        from render.sandbox import CredentialInjection
 
         inj = CredentialInjection(type=injection_type, name=None, template=None)
         call = self.sb.credentials.update if exists else self.sb.credentials.create
