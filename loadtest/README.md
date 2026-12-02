@@ -9,10 +9,14 @@ is the complex version, for rehearsing a full pg-migrate cutover under load:
 - **A generator** (`seed.py`): fills the schema with fuzzed rows in Python, to
   any size from a few MB to 500 GB and beyond. Deterministic, parallel,
   resumable, and able to run on several machines at once.
-- **A web app** (`pgload/`): sends a dialable rate of simple and complex
-  queries at Heroku or Render, shows live Postgres stats for both, walks you
-  through the cutover, and proves the indexes on Render return correct
+- **A web app** (`pgload/`): stands in for your production app. It sends a
+  dialable rate of simple and complex queries at Heroku, and at Render once you
+  switch it there with a button. It shows live Postgres stats for both, walks
+  you through the cutover, and proves the indexes on Render return correct
   results even though the collation changed.
+
+To rehearse a cutover, seed Heroku ([Seeding](#seeding)), deploy the app
+([Run it](#run-it)), then follow [A cutover rehearsal](#a-cutover-rehearsal).
 
 ## The schema
 
@@ -128,37 +132,146 @@ pg-migrate), or `users_per_merchant=100`. `--dry-run` shows the effect.
 
 ## The web app
 
+The app plays the part of your production app. It connects to **both**
+databases at once, from the two URLs you give it, and sends all of its load to
+one of them: the **active** database. Heroku is active when it starts. You
+move the load to Render with a button in the app (see
+[Switching to Render](#switching-to-render)). Whichever database is active,
+the app keeps reading Postgres stats from both and runs its index checks on
+both, so you can watch them side by side.
+
+| | Active database | The other database |
+|---|---|---|
+| Load traffic (the rate dial) | All of it | None |
+| Postgres stats, index checks | Yes | Yes |
+
+The active database is the app's own setting, kept in its memory. Changing it
+changes nothing on Heroku, on Render or in pg-migrate.
+
+### Run it
+
+**On Render**, as its own service next to pg-migrate:
+
+1. In the Render Dashboard, click **New > Blueprint**, pick this repo, and set
+   **Blueprint Path** to `loadtest/render.yaml`. This Blueprint is separate
+   from the one at the repo root and creates one web service, `pg-loadtest`,
+   in Virginia (change `region` in `loadtest/render.yaml` to match your
+   databases).
+2. Render asks for three values:
+   - `AUTH_ISSUER`: the issuer of your sign-in tokens, as for pg-migrate. The
+     root README's Access section lists the other `AUTH_*` settings.
+   - `HEROKU_DATABASE_URL`: the output of
+     `heroku config:get DATABASE_URL -a <app>`.
+   - `RENDER_DATABASE_URL`: the same URL, with the same user, as the
+     migration's **Render database URL** in pg-migrate. Use the internal URL
+     if the app is in the database's region. Until cutover this user can only
+     read, just as your production app's user would.
+3. Open the service's URL and sign in. The app opens with Heroku active and
+   the rate at 0, so nothing runs until you set a rate.
+
+The app checks every request's sign-in token with pg-migrate's own
+`app/pgmigrate/auth.py`.
+
+**Locally**, with sign-in turned off:
+
 ```bash
 pip install -r loadtest/requirements.txt
 PGM_DEV=1 HEROKU_DATABASE_URL=... RENDER_DATABASE_URL=... \
   uvicorn --factory pgload.web:app_from_env --app-dir loadtest --port 8000
 ```
 
-On Render, create a Blueprint from this repo with **Blueprint Path**
-`loadtest/render.yaml`. It deploys one web service with Render's service
-authentication, and verifies every request's token with pg-migrate's own
-`app/pgmigrate/auth.py` (set `AUTH_ISSUER`; the root README's Access section
-lists the rest). `PGM_DEV=1` turns authentication off for local use and is
-ignored on Render.
+Then open http://127.0.0.1:8000. `PGM_DEV=1` turns authentication off and
+is ignored on Render.
 
-| Setting | Default | |
+### Settings
+
+All are environment variables, read once when the app starts.
+
+| Setting | Default | What it does |
 |---|---|---|
-| `HEROKU_DATABASE_URL`, `RENDER_DATABASE_URL` | | Either can be unset. Give Render the same user as the migration's Render database URL |
-| `LOADTEST_TARGET` | `heroku` | Where traffic starts |
+| `HEROKU_DATABASE_URL` | | The Heroku database (the migration's source) |
+| `RENDER_DATABASE_URL` | | The Render database (the migration's target). Use the user in pg-migrate's Render database URL |
+| `LOADTEST_TARGET` | `heroku` | `heroku` or `render`: which database is active when the app **starts**. See below |
 | `LOADTEST_MAX_RPS` | `2000` | Top of the rate dial |
-| `LOADTEST_CONCURRENCY` | `32` | Requests in flight, and pool size, per database. Needs about rate × latency |
-| `LOADTEST_STATEMENT_TIMEOUT_MS` | `5000` | For load queries |
-| `LOADTEST_SCHEMA` | `public` | Where the tables are |
+| `LOADTEST_CONCURRENCY` | `32` (`48` in the Blueprint) | Requests in flight, and pool size, per database. Needs about rate × latency |
+| `LOADTEST_STATEMENT_TIMEOUT_MS` | `5000` | `statement_timeout` for load queries |
+| `LOADTEST_STATS_INTERVAL` | `5` | Seconds between Postgres readouts |
+| `LOADTEST_SCHEMA` | `public` | Where the load-test tables are |
+| `AUTH_ISSUER` | | Required, unless `PGM_DEV=1` locally |
+| `PGM_DEV` | | `1` turns sign-in off. Ignored on Render |
 
-The rate and everything you change in the UI live in memory: a restart or
-deploy sets the rate back to 0 and clears the timeline.
+You can leave out one of the two database URLs. Its **Traffic to** button is
+then greyed out, and the app uses the other one.
+
+**`LOADTEST_TARGET` only picks the starting database.** The app reads it once,
+at startup. After that, the buttons in the app decide, and the setting is not
+read again. The app keeps the rate, the active database and the timeline in
+memory, so after every restart or deploy it comes back with the rate at 0, the
+database `LOADTEST_TARGET` names active, and an empty timeline.
+
+- For a rehearsal, leave it unset. The load starts on Heroku, where your app's
+  traffic is before cutover.
+- After cutover, if you keep the app running, set it to `render`. A later
+  deploy then starts on Render instead of putting the load back on Heroku.
+- Don't change it to switch databases during a rehearsal. A changed
+  environment variable takes effect only after a deploy, and the deploy resets
+  the rate to 0 and clears the timeline. Use the buttons.
+
+If it names a database whose URL isn't set, the app starts on the other one.
+
+### Switching to Render
+
+Two buttons do it. They do exactly the same thing:
+
+- **Traffic to: Heroku | Render**, in the control bar at the top of every tab.
+  Click **Render**. Hover over a button to see the host it sends to.
+- **Switch to Render**, in step 3 of the **Cutover** card at the top of the
+  Traffic tab. It asks you to confirm.
+
+Click **Heroku** in the control bar to switch back. You can switch either way
+as often as you like.
+
+When you switch:
+
+- New requests go to Render at once. Requests already running finish on
+  Heroku.
+- Before it sends anything to a database for the first time, the app reads
+  the seed's plan from that database's `loadtest_meta` table and samples a
+  few hundred real ids, emails and SKUs, so nothing is sent for a moment. If
+  that fails, for example because Render's tables aren't loaded yet, the app
+  sends nothing, retries every 15 seconds, and writes the error to the
+  service's logs.
+- The charts shade the time spent on each database, and the Timeline tab
+  records who switched and when.
+
+What Render does with the traffic depends on whether pg-migrate's Cut over
+has run:
+
+| | Before Cut over | After Cut over |
+|---|---|---|
+| Reads | Work, with the data as far behind as replication. The report query fails: its materialized view is empty until cutover refreshes it | Work |
+| Writes | Fail with `permission denied`: the app's user can only read | Work |
+
+This is the usual setup, where pg-migrate logs in to Render as its own
+superuser and gives your app's user read-only access until Cut over. If your
+Render user can disable triggers itself, it owns the tables from the start and
+its writes work before Cut over too (docs/runbook.md, "Reading Render before
+cutover"). Don't send writes to Render before Cut over in that case.
+
+**The button is not the cutover.** In a real migration, the runbook's cutover
+window (docs/runbook.md, section 4) has two parts: **Cut over** in pg-migrate
+moves the data and hands ownership to your app's user, then step 5, "Point
+the app at Render", changes your app's `DATABASE_URL` and restarts it. The
+button is step 5 for the load-test app. It already has both URLs, so the
+switch takes one click and no restart.
 
 ### Traffic
 
-The control bar picks the database, sets the rate (slider, box or presets),
-pauses writes and pauses all traffic. The load is open-loop: requests start at
-the set rate whether or not earlier ones finished, as real traffic does. When
-the concurrency limit is reached, requests are counted as **shed** rather than
+The control bar at the top of every tab picks the active database (**Traffic
+to**), sets the rate (slider, box or presets), pauses writes (**Writes**) and
+pauses all traffic. The load is open-loop: requests start at the set rate
+whether or not earlier ones finished, as real traffic does. When the
+concurrency limit is reached, requests are counted as **shed** rather than
 queued, so the achieved rate drops below the target and you see it. One
 process sustains about 2,000 req/s.
 
@@ -230,30 +343,52 @@ exactly that index to fail.
 
 ## A cutover rehearsal
 
+You work in two browser tabs: pg-migrate, which moves the data, and this app,
+which plays your production app's traffic.
+
 1. **Seed Heroku**: `seed.py --url "$HEROKU_DATABASE_URL" --size ...`.
-2. **Start traffic.** Deploy the app, point it at Heroku, and dial the rate,
-   writes on. Leave it running throughout.
-3. **Prepare Render with pg-migrate** (docs/runbook.md). Use the **Add to
-   timeline** box to note each step.
+2. **Start traffic on Heroku.** Deploy the app ([Run it](#run-it)). It
+   opens with **Traffic to** on Heroku. Set a rate, leave **Writes** on, and
+   leave it running throughout.
+3. **Prepare Render with pg-migrate** (docs/runbook.md). Note each step on the
+   timeline with the **Add to timeline** box in the Cutover card.
    - Preflight blocks `page_views`, `courier_pings` and `audit_events`; the
      Replication keys step gives them a key while traffic keeps writing to them.
    - Load schema, Start sync, Build indexes. On the Postgres tab, Bucardo's
      queue and the newest-ids table show replication keeping up.
-   - Run the index checks any time: Render is readable before cutover. Indexes
-     Build indexes hasn't made yet show as incomplete, never as failures.
-     Switching traffic to Render now shows what the app would see: reads work,
-     writes fail with `permission denied`, and the report query fails until
-     cutover refreshes its materialized view.
-4. **Cut over.** The Traffic tab's Cutover card follows the runbook:
-   1. **Pause writes**, the app's maintenance mode. Reads continue on Heroku.
-   2. Run **Cut over** in pg-migrate; mark when it starts and finishes.
-   3. **Switch to Render.**
-   4. **Resume writes.** The card shows how long writes were paused.
+   - Run the index checks (**Run checks** on the Indexes & collation tab) any
+     time: Render is readable before cutover. Indexes Build indexes hasn't made
+     yet show as incomplete, never as failures.
+   - Optional: click **Render** under **Traffic to** to see what your app
+     would see if it switched too early: reads work, writes fail with
+     `permission denied`, and the report query fails. Click **Heroku** to
+     switch back before you go on.
+4. **Cut over.** The **Cutover** card at the top of the Traffic tab has the
+   runbook's cutover window as four steps, left to right:
+   1. **Pause writes.** Click **Pause writes** in step 1. This is the load
+      test's `heroku maintenance:on`: write queries leave the mix and reads
+      keep going to Heroku. The
+      **Write downtime** clock starts. pg-migrate's Cut over dialog asks you
+      to confirm that maintenance mode is on and that everything that writes
+      is scaled to zero. For the load test, this pause covers both.
+   2. **Run Cut over in pg-migrate**, on the migration's page there. Click
+      **Mark started** here when you start it and **Mark finished** when it
+      succeeds. They only put markers on the timeline: the app can't see
+      pg-migrate. If Cut over reports a `MISMATCH`, stop and follow the
+      runbook. Don't switch.
+   3. **Switch to Render.** Click **Switch to Render** in step 3 and confirm.
+      Reads now go to Render. This is the runbook's "Point the app at
+      Render".
+   4. **Resume writes.** Click **Resume writes** in step 4. Writes now go to
+      Render and succeed, because Cut over made the app's user the tables'
+      owner. The card shows how long writes were paused.
 5. **Validate.** Run the index checks right after the switch, with writes
    paused if you want data parity to match everywhere. Then watch Render
    carry the load: errors, latency, and sequential scans on big tables.
+6. **Optional: keep the app running.** Set `LOADTEST_TARGET=render` so a
+   later deploy starts on Render ([Settings](#settings)).
 
-## Layout and tests
+## Layout
 
 | Path | What |
 |---|---|
@@ -266,15 +401,37 @@ exactly that index to fail.
 | `pgload/pgstats.py`, `pgload/validate.py` | Postgres readouts; index and collation checks |
 | `render.yaml` | Blueprint for the app |
 
+## Tests
+
 ```bash
 cd loadtest && pip install -r requirements-dev.txt
-python -m pytest -q                                     # unit and web tests
+python -m pytest -q
+```
+
+This runs the unit and web tests. The database tests are skipped unless
+`LOADTEST_TEST_URL` is set.
+
+**`LOADTEST_TEST_URL` is for the tests only.** The web app and `seed.py`
+never read it, and it has nothing to do with `HEROKU_DATABASE_URL` or
+`RENDER_DATABASE_URL`. It is a superuser URL to a throwaway Postgres server
+where the tests make their own databases, standing in for Heroku (en_US.UTF-8)
+and Render (C.UTF-8). **Never point it at a real database.** The tests drop
+and recreate the databases `lt_source`, `lt_target`, `lt_many` and `lt_one`
+on that server.
+
+The server needs PostGIS and the en_US.UTF-8 and C.UTF-8 locales. The
+`postgis/postgis` image has all three, and CI uses it:
+
+```bash
+docker run -d --name loadtest-pg -e POSTGRES_PASSWORD=pw -p 5432:5432 postgis/postgis:17-3.5
+```
+
+```bash
 LOADTEST_TEST_URL=postgresql://postgres:pw@127.0.0.1:5432/postgres python -m pytest -q
 ```
 
-With `LOADTEST_TEST_URL` (a superuser on a server with PostGIS and the
-en_US.UTF-8 and C.UTF-8 locales, such as the `postgis/postgis` image) the
-tests also seed two databases with different collations, check they hold the
-same rows, rerun the seed as a no-op, run three copies of one seed at once
-and compare the result with a single run, run every query on both, and run
-the validator, including the corrupted-index case. CI runs them all.
+With it, the tests also seed two databases with different collations, check
+they hold the same rows, rerun the seed as a no-op, run three copies of one
+seed at once and compare the result with a single run, run every query on
+both, and run the validator, including the corrupted-index case. CI runs them
+all.
