@@ -20,6 +20,7 @@ services:
   - type: web
     name: pg-loadtest
     runtime: python
+    region: virginia
     # One process drives the load; one CPU sustains about 2,000 req/s.
     plan: 1c-2g
     authentication:
