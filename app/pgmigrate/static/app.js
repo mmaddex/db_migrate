@@ -678,7 +678,7 @@ const MORE_INFO = {
     links: [['Render: sandbox files', 'https://render.com/docs/sandboxes-files']],
   },
   status_exact: {
-    text: 'Runs `status.sh --exact`: `SELECT count(*)` on every table on Heroku and on Render, where Status shows estimates. Slow on large tables. '
+    text: 'Runs `status.sh --exact`: `SELECT count(*)` on every table on Heroku and on Render. Status counts only small tables exactly and estimates the rest (marked ≈). Slow on large tables. '
       + 'If Bucardo is running, it also prints `bucardo status` and the end of the Bucardo log.',
     links: [['Bucardo: status', `${BUCARDO_CLI}#viewing-information`]],
   },
@@ -820,7 +820,7 @@ function drawStatus(v) {
     <dt>Phase</dt><dd><strong>${esc(PHASES[s.phase] || s.phase)}</strong> <span class="muted">${esc(s.phase_detail)}</span></dd>
     <dt>Processes</dt><dd class="btn-row">${proc(s.processes.bucardo, 'Bucardo')}${s.processes.sync === undefined ? '' : proc(s.processes.sync, 'Sync')}${proc(s.processes.watchdog, 'Watchdog')}${proc(s.processes.local_postgres, 'Control DB')}</dd>
     <dt>Last sync run</dt><dd>${lr ? `${esc(lr.status || '')} <span class="faint">${esc(ago(lr.ended || lr.started))}</span>` : '–'}</dd>
-    <dt>Totals</dt><dd class="num">${fmtNum(s.totals.target_rows)} on Render / ${fmtNum(s.totals.source_rows)} on Heroku <span class="faint">(${s.exact_counts ? 'exact' : 'estimated'})</span></dd>
+    <dt>Totals</dt><dd class="num">${fmtNum(s.totals.target_rows)} on Render / ${fmtNum(s.totals.source_rows)} on Heroku <span class="faint">(${esc(countsLabel(s))})</span></dd>
     <dt>Image</dt><dd class="mono">${esc(s.image_revision)}</dd>
   </dl>`);
   if ((s.copy_progress || []).length) {
@@ -929,14 +929,20 @@ function appendLog(pre, text) {
   pre.appendChild(frag);
 }
 
+// status.sh counts small tables exactly and estimates the rest (each table says
+// which); with --exact, or when every table is small, all counts are exact.
+const countsLabel = (s) => (s.exact_counts ? 'exact'
+  : ((s.tables || []).some((t) => t.exact) ? 'exact for small tables, ≈ estimated' : 'estimated'));
+const fmtCount = (n, exact) => (exact === false && n != null ? `≈ ${fmtNum(n)}` : fmtNum(n));
+
 function drawTables(v) {
   const s = remote(v);
   if (!s || !(s.tables || []).length) { patch($('#d-tables'), '<p class="card-body muted">No table counts yet.</p>'); $('#d-tables-note').textContent = ''; return; }
-  $('#d-tables-note').textContent = s.exact_counts ? 'exact counts' : 'estimated counts';
+  $('#d-tables-note').textContent = `${countsLabel(s)} counts`;
   patch($('#d-tables'), `<table><thead><tr><th>Table</th><th class="r">Heroku</th><th class="r">Render</th><th></th></tr></thead><tbody>
     ${s.tables.map((t) => {
       const pct = t.source_rows ? Math.min(100, Math.round((100 * (t.target_rows || 0)) / t.source_rows)) : (t.target_rows ? 100 : 0);
-      return `<tr><td class="mono">${esc(t.table)}</td><td class="r num">${fmtNum(t.source_rows)}</td><td class="r num">${fmtNum(t.target_rows)}</td>
+      return `<tr><td class="mono">${esc(t.table)}</td><td class="r num">${fmtCount(t.source_rows, t.exact)}</td><td class="r num">${fmtCount(t.target_rows, t.exact)}</td>
         <td style="width:120px"><div class="bar"><span style="width:${pct}%"></span></div></td></tr>`;
     }).join('')}</tbody></table>`);
 }

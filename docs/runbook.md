@@ -265,8 +265,10 @@ are in `sandbox/`.
   [file download](https://render.com/docs/sandboxes-files), and saves it
   under Artifacts as a `.tar.gz`, up to 200 MB. It runs no script.
 - **Exact row counts** runs `status.sh --exact`: `SELECT count(*)` on every
-  table on Heroku and on Render. Status shows estimates. This reads every
-  row, so it is slow on large tables. If Bucardo is running, it also prints
+  table on Heroku and on Render. Status counts only the smallest tables
+  exactly, up to `STATUS_EXACT_COUNT_MB` (32 MB) of each database per check,
+  and shows estimates, marked ≈, for the rest. This reads every row, so it is
+  slow on large tables. If Bucardo is running, it also prints
   `bucardo status`
   ([viewing information](https://bucardo.org/Bucardo/cli/#viewing-information))
   and the end of the Bucardo log.

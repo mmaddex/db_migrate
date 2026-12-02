@@ -429,6 +429,16 @@ sleep 5
 stop_writer
 pass "writer stopped (this is the 'writes to Heroku have stopped' moment)"
 
+step "status counts small tables exactly, and marks the rest as estimates"
+# Heroku no longer changes, so its counts can be compared across two runs.
+exact_src="$(mig /opt/migrate/status.sh --exact --json | jq -c '[.tables[] | [.table, .source_rows]]')"
+st="$(mig /opt/migrate/status.sh --json)"
+jq -e '.exact_counts and all(.tables[]; .exact)' >/dev/null <<<"$st" || fail "status did not count the (small) test tables exactly"
+[ "$(jq -c '[.tables[] | [.table, .source_rows]]' <<<"$st")" = "$exact_src" ] || fail "status counts differ from status.sh --exact"
+mig env STATUS_EXACT_COUNT_MB=0 /opt/migrate/status.sh --json | jq -e '(.exact_counts | not) and all(.tables[]; .exact == false)' >/dev/null \
+  || fail "with no budget for exact counts, status does not mark the counts as estimates"
+pass "exact within STATUS_EXACT_COUNT_MB, estimates marked beyond it"
+
 # ---------------------------------------------------------------- cutover
 step "cutover.sh"
 set +e; mig /opt/migrate/cutover.sh >/dev/null 2>&1; rc=$?; set -e

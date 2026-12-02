@@ -3,7 +3,8 @@
 #
 #   status.sh            human-readable report
 #   status.sh --json     machine-readable report (used by the web UI)
-#   status.sh --exact    exact row counts (count(*)) instead of estimates
+#   status.sh --exact    exact row counts (count(*)) for every table; without
+#                        it, small tables are counted and the rest estimated
 #
 # The phase comes from the databases, not from Bucardo's own output, which
 # Getsafe found unreliable:
@@ -95,22 +96,64 @@ if [ $dst_up = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- tables
-# Estimates: reltuples once the table has been analyzed (or indexed), else
-# n_live_tup. n_live_tup alone can overshoot right after Bucardo's initial
-# copy (its TRUNCATE-then-DELETE fallback inside a savepoint skews the
-# counters until the next ANALYZE), so it is only the fallback.
-count_sql="
-  SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname),
-         (CASE WHEN c.reltuples >= 0 THEN c.reltuples ELSE coalesce(s.n_live_tup, 0) END)::bigint
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
-  ORDER BY 1"
+# One row per table: name, rows, and whether the count is exact (t/f).
+#
+# The smallest tables are counted exactly with count(*), up to
+# STATUS_EXACT_COUNT_MB of table data per database per run (smallest first),
+# so the app's status polling reads at most that much. Estimates go stale on
+# small tables, which change by too few rows for autovacuum to analyze them.
+# Reading a table's size or rows waits for an ACCESS EXCLUSIVE lock (Bucardo's
+# copy holds one from its TRUNCATE until it commits), so tables with one held
+# or requested are estimated instead; a lock taken in between hits the lock
+# timeout, and then every table is estimated, which reads no table at all.
+#
+# Estimates: n_live_tup, which follows every insert and delete, once the
+# table has been vacuumed or analyzed since the server's statistics were last
+# reset (a crash resets them, and n_live_tup restarts from 0); before that,
+# reltuples, which only VACUUM, ANALYZE and CREATE INDEX update. Right after
+# Bucardo's initial copy, n_live_tup is double the real count (Bucardo's
+# ANALYZE runs before the copy's own counts are added). With autovacuum's
+# default settings, that sets off an ANALYZE within a minute or so on any table
+# above about 55 rows, which corrects it, and smaller tables are counted.
+estimate_sql="
+    SELECT c.oid, c.relkind, quote_ident(n.nspname)||'.'||quote_ident(c.relname) AS name,
+           (CASE WHEN s.last_vacuum IS NOT NULL OR s.last_autovacuum IS NOT NULL
+                   OR s.last_analyze IS NOT NULL OR s.last_autoanalyze IS NOT NULL THEN s.n_live_tup
+                 WHEN c.reltuples >= 0 THEN c.reltuples
+                 ELSE coalesce(s.n_live_tup, 0) END)::bigint AS estimate
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+    WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))"
+count_sql() { # count_sql BUDGET_BYTES
+  printf '%s' "
+  WITH e AS ($estimate_sql
+  ), t AS (
+    -- A partitioned table ('p') has no rows of its own: count(*) would read every partition.
+    SELECT e.*, CASE WHEN relkind = 'r' AND NOT EXISTS (
+                       SELECT 1 FROM pg_locks l WHERE l.relation = e.oid AND l.mode = 'AccessExclusiveLock')
+                     THEN pg_relation_size(oid) END AS bytes
+    FROM e
+  ), counted AS (
+    SELECT oid FROM (SELECT oid, sum(bytes) OVER (ORDER BY bytes, oid) AS running FROM t WHERE bytes IS NOT NULL) r
+    WHERE running <= $1
+  )
+  SELECT name,
+         CASE WHEN oid IN (SELECT oid FROM counted)
+              THEN (xpath('/row/n/text()', query_to_xml(format('SELECT count(*) AS n FROM ONLY %s', oid::regclass), false, true, '')))[1]::text::bigint
+              ELSE estimate END,
+         oid IN (SELECT oid FROM counted)
+  FROM t ORDER BY 1"
+}
+table_counts() { # table_counts psql_src|psql_dst
+  "$1" -c "SET lock_timeout = '1s'" -c "SET statement_timeout = '20s'" \
+       -c "$(count_sql $(( STATUS_EXACT_COUNT_MB * 1048576 )))" </dev/null 2>/dev/null \
+    || "$1" -c "SELECT name, estimate, false FROM ($estimate_sql) e ORDER BY 1" </dev/null 2>/dev/null
+}
 exact_counts() {
   local side="$1" t
   while IFS= read -r t; do
     [ -n "$t" ] || continue
-    printf '%s\t%s\n' "$t" "$("$side" -c "SELECT count(*) FROM $t" </dev/null 2>/dev/null || echo -1)"
+    printf '%s\t%s\tt\n' "$t" "$("$side" -c "SELECT count(*) FROM $t" </dev/null 2>/dev/null || echo -1)"
   done <<EOF
 $(list_tables "$side" 2>/dev/null)
 EOF
@@ -120,8 +163,8 @@ if [ $EXACT = 1 ]; then
   [ $src_up = 1 ] && exact_counts psql_src >"$TMP/src.tsv"
   [ $dst_up = 1 ] && exact_counts psql_dst >"$TMP/dst.tsv"
 else
-  [ $src_up = 1 ] && psql_src -c "$count_sql" >"$TMP/src.tsv" 2>/dev/null
-  [ $dst_up = 1 ] && psql_dst -c "$count_sql" >"$TMP/dst.tsv" 2>/dev/null
+  [ $src_up = 1 ] && table_counts psql_src >"$TMP/src.tsv"
+  [ $dst_up = 1 ] && table_counts psql_dst >"$TMP/dst.tsv"
 fi
 
 # ----------------------------------------------------------------- phase
@@ -199,22 +242,24 @@ REPORT="$(jq -n \
   --argjson hb_age "$hb_age" --argjson otc "$otc" --argjson sync_status "$sync_status" \
   --argjson last_run "$last_run" --argjson copy "$copy_progress" --argjson idx "$index_progress" \
   --argjson invalid "$invalid_indexes" --argjson jobs "$jobs_json" --argjson markers "$markers" \
-  --argjson exact "$([ $EXACT = 1 ] && echo true || echo false)" \
   --rawfile src "$TMP/src.tsv" --rawfile dst "$TMP/dst.tsv" \
   --arg log_tail "$log_tail" --arg restarts "$restarts" \
   --args '
-  def rows($s): $s | split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: (.[1] | tonumber? // null)}) | from_entries;
+  def rows($s): $s | split("\n") | map(select(length > 0) | split("\t")
+    | {key: .[0], value: {n: (.[1] | tonumber? // null), exact: (.[2] == "t")}}) | from_entries;
   (rows($src)) as $S | (rows($dst)) as $D |
   ([$S, $D] | map(keys) | add | unique) as $names |
+  [$names[] | {table: ., source_rows: $S[.].n, target_rows: $D[.].n,
+               exact: ([$S[.], $D[.]] | all(. == null or .exact))}] as $tables |
   {
     generated_at: $at, image_revision: $image, sync_name: $sync, schemas: $schemas,
     phase: $phase, phase_detail: $detail, healthy: $healthy,
     processes: {local_postgres: $pg_local, bucardo: $bucardo, sync: $sync_running, watchdog: $watchdog, watchdog_heartbeat_age_s: $hb_age},
     bucardo_sync: {onetimecopy: $otc, status: $sync_status, last_run: $last_run},
     copy_progress: $copy, index_progress: $idx, invalid_indexes: $invalid,
-    markers: $markers, jobs: $jobs, exact_counts: $exact,
-    tables: [$names[] | {table: ., source_rows: $S[.], target_rows: $D[.]}],
-    totals: {source_rows: ([$S[]] | map(. // 0) | add // 0), target_rows: ([$D[]] | map(. // 0) | add // 0)},
+    markers: $markers, jobs: $jobs, exact_counts: ($tables | all(.exact)),
+    tables: $tables,
+    totals: {source_rows: ([$S[].n] | map(. // 0) | add // 0), target_rows: ([$D[].n] | map(. // 0) | add // 0)},
     watchdog_restarts: ($restarts | split("\n") | map(select(length > 0))),
     log_tail: ($log_tail | split("\n")),
     errors: $ARGS.positional
@@ -240,8 +285,9 @@ jq -r '
   (if (.invalid_indexes | length) > 0 then "INVALID INDEXES: " + (.invalid_indexes | join(", ")) else empty end),
   (if (.errors | length) > 0 then "ERRORS:   " + (.errors | join("; ")) else empty end),
   "",
-  "TABLE (\(if .exact_counts then "exact" else "estimated" end) rows)                   SOURCE       TARGET",
-  (.tables[] | "\(.table | .[0:40] | . + (" " * (40 - length)))  \(.source_rows // "-" | tostring | (" " * (11 - length)) + .)  \(.target_rows // "-" | tostring | (" " * (11 - length)) + .)"),
+  ("TABLE (\(if .exact_counts then "exact rows" elif any(.tables[]; .exact) then "rows, ~ estimated" else "estimated rows" end))" | . + (" " * (41 - length)) + "     SOURCE       TARGET"),
+  (.tables[] | (if .exact then "" else "~" end) as $m
+   | "\(.table | .[0:40] | . + (" " * (40 - length)))  \(.source_rows // "-" | tostring | $m + . | (" " * (11 - length)) + .)  \(.target_rows // "-" | tostring | $m + . | (" " * (11 - length)) + .)"),
   "TOTAL                                     \(.totals.source_rows | tostring | (" " * (11 - length)) + .)  \(.totals.target_rows | tostring | (" " * (11 - length)) + .)",
   (if (.watchdog_restarts | length) > 0 then "", "WATCHDOG RESTARTS:", (.watchdog_restarts[]) else empty end)
 ' <<<"$REPORT"
