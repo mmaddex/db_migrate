@@ -2,18 +2,24 @@
 
 Used by loadtest/seed.py; see its --help. Phases:
 
-  schema    extensions, tables (sql/tables.sql), and the plan in loadtest_meta
+  schema    clear the schema (everything but extensions) and pg-migrate's
+            bucardo schema, then extensions, tables (sql/tables.sql), and
+            the plan in loadtest_meta
   load      every chunk not yet in loadtest_seed_progress, in parallel
   index     sql/indexes.sql, stage by stage, statements in parallel
   finalize  identity sequences, ANALYZE, materialized view, seeded id ranges
 
-Each chunk loads in one transaction that also records it in
-loadtest_seed_progress, so a chunk is either fully in or not at all. Rerun
-after an interruption and the load carries on where it stopped.
+A run without --resume starts with the schema phase, so it always starts
+from an empty database. --resume skips it and continues the seed already
+there. Each chunk loads in one transaction that also records it in
+loadtest_seed_progress, so a chunk is either fully in or not at all, and
+--resume after an interruption carries on where the load stopped.
 
-Several seed.py processes, on as many machines as you like, can run the same
-command against one database at once. Advisory locks coordinate them:
-  * schema creation and plan storage take turns (pg_advisory_lock);
+Several seed.py processes, on as many machines as you like, can work on one
+database at once: start one normally and the rest with --resume. Advisory
+locks coordinate them:
+  * clearing, schema creation and plan storage happen under one lock, and
+    clearing refuses while another seed.py is connected;
   * a chunk is claimed with pg_try_advisory_xact_lock, so a process skips
     chunks another one is loading instead of waiting, and a chunk whose
     process died is free again and gets loaded on a later pass;
@@ -41,8 +47,6 @@ from .gen import COLUMNS, IDENTITY_TABLES, NO_INDEX_TABLES, TASK_TABLES, TASKS, 
 
 SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
 EXTENSIONS = ("hstore", "postgis")
-DROP_ORDER = ("region_store_stats", "order_overview") + tuple(reversed(COLUMNS)) + (
-    "loadtest_seed_progress", "loadtest_meta")
 COPY_BLOCK = 4000  # rows per write to the COPY stream
 
 
@@ -113,54 +117,123 @@ def schema_lock(conn: psycopg.Connection, schema: str) -> None:
     conn.execute("SELECT pg_advisory_lock(hashtext(%s))", [lock_key(schema, "schema")])
 
 
-def drop_all(url: str, schema: str) -> None:
-    with connect(url, schema) as conn:
-        schema_lock(conn, schema)
-        others = conn.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                              "AND application_name = 'pgload-seed' AND pid <> pg_backend_pid()").fetchone()[0]
-        if others:
-            raise SystemExit("--reset refused: another seed.py is connected to this database, and resetting "
-                             "would drop its work. Stop it first, and reset from one machine only.")
-        for name in DROP_ORDER:
-            kind = {"region_store_stats": "MATERIALIZED VIEW", "order_overview": "VIEW"}.get(name, "TABLE")
-            conn.execute(sql.SQL("DROP {} IF EXISTS {} CASCADE").format(sql.SQL(kind), sql.Identifier(name)))
-        conn.execute("DROP FUNCTION IF EXISTS touch_updated_at() CASCADE")
-    log(f"dropped the load-test tables in schema {schema}")
+# Objects in a schema that can be dropped, skipping anything an extension
+# owns (on Render, postgis and hstore usually live in public). Ordered so
+# dependents go first; CASCADE takes care of the rest.
+CLEARABLE = """
+SELECT kind, name, ident, bytes FROM (
+  SELECT CASE c.relkind WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'v' THEN 'VIEW' WHEN 'f' THEN 'FOREIGN TABLE'
+              WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind,
+         c.relname AS name, format('%%I.%%I', n.nspname, c.relname) AS ident,
+         CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_total_relation_size(c.oid) ELSE 0 END AS bytes,
+         CASE c.relkind WHEN 'm' THEN 1 WHEN 'v' THEN 2 WHEN 'f' THEN 3 WHEN 'S' THEN 5 ELSE 4 END AS ord
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = %(schema)s AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND NOT c.relispartition
+    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                    AND d.deptype IN ('e', 'i', 'a'))
+  UNION ALL
+  SELECT 'ROUTINE', p.proname, format('%%I.%%I(%%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)),
+         0, 6
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = %(schema)s
+    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                    AND d.deptype IN ('e', 'i'))
+  UNION ALL
+  SELECT CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, t.typname,
+         format('%%I.%%I', n.nspname, t.typname), 0, 7
+  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+  WHERE n.nspname = %(schema)s AND t.typtype IN ('d', 'e', 'r', 'c')
+    AND (t.typtype <> 'c' OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')
+    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid
+                    AND d.deptype IN ('e', 'i'))
+) o ORDER BY ord, name"""
 
 
-def create_schema(url: str, schema: str) -> None:
+def schema_lock(conn: psycopg.Connection, schema: str) -> None:
+    """Serialize clearing, schema creation and plan storage across seed.py
+    processes; held until the connection closes."""
+    conn.execute("SELECT pg_advisory_lock(hashtext(%s))", [lock_key(schema, "schema")])
+
+
+def clear_database(conn: psycopg.Connection, schema: str) -> None:
+    """Drop everything in `schema` except what extensions own, and pg-migrate's
+    bucardo schema (its triggers go with it). One transaction: all or nothing."""
+    others = conn.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                          "AND application_name = 'pgload-seed' AND pid <> pg_backend_pid()").fetchone()[0]
+    if others:
+        raise SystemExit(
+            "Refusing to clear the database: another seed.py is connected to it, and clearing would delete its "
+            "work. To join that load from this machine, run seed.py --resume. To start over, stop it first.")
+    if not conn.execute("SELECT to_regnamespace(%s)", [schema]).fetchone()[0]:
+        return
+    objs = conn.execute(CLEARABLE, {"schema": schema}).fetchall()
+    has_bucardo = bool(conn.execute("SELECT to_regnamespace('bucardo')").fetchone()[0])
+    if not objs and not has_bucardo:
+        log(f"clear: schema {schema} is already empty")
+        return
+    counts: dict[str, int] = {}
+    for kind, *_ in objs:
+        counts[kind] = counts.get(kind, 0) + 1
+    log(f"clear: dropping {', '.join(f'{n} {k.lower()}' + ('s' if n > 1 else '') for k, n in counts.items())} "
+        f"in schema {schema} ({human(sum(o[3] for o in objs))})" + ("; and schema bucardo" if has_bucardo else ""))
+    try:
+        with conn.transaction():
+            # Wait for other sessions' locks (the load-test app, Bucardo) a bounded time.
+            conn.execute("SET LOCAL lock_timeout = '30s'")
+            if has_bucardo:
+                conn.execute("DROP SCHEMA bucardo CASCADE")
+            for kind, _name, ident, _bytes in objs:
+                # CASCADE may already have dropped it via an earlier object.
+                if kind == "ROUTINE":
+                    conn.execute(sql.SQL("DROP ROUTINE IF EXISTS {} CASCADE").format(sql.SQL(ident)))
+                else:
+                    conn.execute(sql.SQL("DROP {} IF EXISTS {} CASCADE").format(sql.SQL(kind), sql.SQL(ident)))
+    except psycopg.errors.LockNotAvailable:
+        raise SystemExit("clear: gave up after waiting 30 s for locks. Another session (the load-test app, Bucardo, "
+                         "or an open transaction) is using these tables; stop it, or pause its traffic, and rerun. "
+                         "Nothing was dropped.") from None
+    except psycopg.errors.InsufficientPrivilege as e:
+        raise SystemExit(f"clear: {e.diag.message_primary}. The database user must own everything in schema "
+                         f"{schema} (and bucardo). Nothing was dropped.") from None
+    log(f"clear: schema {schema} is empty")
+
+
+def create_schema(conn: psycopg.Connection, schema: str) -> None:
+    conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+    # Extensions first, under the default search_path, so they land where the
+    # platform puts them (heroku_ext on Heroku) rather than in schema.
+    conn.execute("RESET search_path")
+    for ext in EXTENSIONS:
+        conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS {}").format(sql.Identifier(ext)))
+    set_search_path(conn, schema)
+    conn.execute((SQL_DIR / "tables.sql").read_text())
+    log(f"schema ready in {schema}; hstore/postgis in {', '.join(ext_schemas(conn))}")
+
+
+def prepare(url: str, schema: str, requested: Plan | None, *, fresh: bool) -> Plan:
+    """Fresh: clear the database, create the schema and store the requested plan.
+    Otherwise: the stored plan, to resume or join. All under the schema lock, so
+    a process joining can't see a half-built schema."""
     with psycopg.connect(url, autocommit=True, application_name="pgload-seed") as conn:
-        # Concurrent CREATE ... IF NOT EXISTS can still collide, so one at a time.
         schema_lock(conn, schema)
-        conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
-        # Extensions first, under the default search_path, so they land where
-        # the platform puts them (heroku_ext on Heroku) rather than in schema.
-        for ext in EXTENSIONS:
-            conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS {}").format(sql.Identifier(ext)))
+        if fresh:
+            clear_database(conn, schema)
+            create_schema(conn, schema)
+            put_meta(conn, "plan", requested.to_json())
+            put_meta(conn, "state", {"phase": "load", "started_at": time.time()})
+            return requested
         set_search_path(conn, schema)
-        conn.execute((SQL_DIR / "tables.sql").read_text())
-        log(f"schema ready in {schema}; hstore/postgis in {', '.join(ext_schemas(conn))}")
-
-
-def resolve_plan(url: str, schema: str, requested: Plan | None, *, reset: bool) -> Plan:
-    """The plan already stored in the database, or the requested one stored now."""
-    with connect(url, schema) as conn:
-        schema_lock(conn, schema)
         stored = get_meta(conn, "plan")
-        if stored:
-            stored = Plan.from_json(stored)
-            if requested and not reset and _shape(stored) != _shape(requested):
-                raise SystemExit(
-                    "This database already holds a load-test plan with different settings:\n"
-                    f"  stored:    {describe(stored)}\n  requested: {describe(requested)}\n"
-                    "Run without --size/--seed/--shape to continue the stored plan, or add --reset to "
-                    "drop the load-test tables and start over.")
-            return stored
-        if not requested:
-            raise SystemExit("No plan stored in this database yet: pass --size.")
-        put_meta(conn, "plan", requested.to_json())
-        put_meta(conn, "state", {"phase": "load", "started_at": time.time()})
-        return requested
+        if not stored:
+            raise SystemExit("Nothing to resume: this database holds no load-test plan. Start a seed with --size "
+                             "(without --resume) first; other machines can join it with --resume once it's running.")
+        stored = Plan.from_json(stored)
+        if requested and _shape(stored) != _shape(requested):
+            raise SystemExit(
+                "--resume with different settings from the seed in this database:\n"
+                f"  stored:    {describe(stored)}\n  requested: {describe(requested)}\n"
+                "Drop --size/--seed/--shape to resume it, or run without --resume to clear it and start over.")
+        return stored
 
 
 def _shape(p: Plan) -> dict:
@@ -344,7 +417,8 @@ def load(url: str, schema: str, plan: Plan, *, workers: int) -> None:
                         progress(mon, first)
         except KeyboardInterrupt:
             pool.terminate()
-            raise SystemExit("\ninterrupted: finished chunks are saved; run the same command again to resume")
+            raise SystemExit("\ninterrupted: finished chunks are saved; run seed.py --resume to continue "
+                             "(without --resume it clears the database and starts over)")
         progress(mon, first)
     log(f"load: done in {duration(time.monotonic() - start)}; this process loaded {mine:,} of the "
         f"{total_chunks:,} chunks")
@@ -516,20 +590,22 @@ def main_phases(args) -> None:
             raise SystemExit("--dry-run needs --size")
         print_plan(requested)
         return
-    if args.reset:
-        if not args.yes:
-            raise SystemExit("--reset drops every load-test table in the schema; add --yes to confirm")
-        drop_all(url, schema)
-    phases = ["schema", "load", "index", "finalize"] if args.phase == "all" else [args.phase]
-    if "schema" in phases or args.phase == "all":
-        create_schema(url, schema)
-    plan = resolve_plan(url, schema, requested, reset=args.reset)
-    if args.phase in ("all", "schema"):
+    # A fresh run clears the database and starts over. --resume, and the
+    # single later phases, continue the seed that's already there.
+    fresh = not args.resume and args.phase in ("all", "schema")
+    if fresh and not requested:
+        raise SystemExit("Pass --size to clear the database and seed it from scratch, or --resume to continue "
+                         "(or join, from another machine) the seed already in it.")
+    if args.resume and args.phase == "schema":
+        raise SystemExit("--phase schema always starts over; drop --resume")
+    plan = prepare(url, schema, requested, fresh=fresh)
+    if fresh:
         print_plan(plan)
+    phases = ["load", "index", "finalize"] if args.phase == "all" else [args.phase]
     if "load" in phases:
         load(url, schema, plan, workers=args.workers)
         if not load_complete(url, schema, plan):
-            raise SystemExit("load incomplete: some chunks failed; run again to resume")
+            raise SystemExit("load incomplete: some chunks failed; rerun with --resume to finish it")
     if "index" not in phases and "finalize" not in phases:
         return
     if not load_complete(url, schema, plan):

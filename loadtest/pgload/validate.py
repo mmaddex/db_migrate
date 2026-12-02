@@ -36,6 +36,7 @@ import asyncio
 import hashlib
 import logging
 import random
+import re
 import time
 
 import psycopg
@@ -88,6 +89,19 @@ PARITY = [("users", "id"), ("merchants", "id"), ("stores", "id"), ("products", "
 PARITY_MAX_KEY = {"order_items": "orders", "inventory": "stores", "cart_items": "users", "payments": "payments",
                   "deliveries": "orders", "reviews": "orders", "delivery_zones": "delivery_zones"}
 
+# Columns the load test's writes change in rows the seed created (keep in step
+# with queries.WRITES). An index keyed on one of them can legitimately differ
+# between Heroku and Render, so it's checked on each database separately.
+LIVE_COLUMNS = {
+    "users": {"prefs", "last_seen_at"},
+    "orders": {"status", "updated_at", "subtotal_cents", "total_cents"},
+    "payments": {"status"},
+    "deliveries": {"status", "courier_id", "picked_up_at", "delivered_at"},
+    "inventory": {"quantity", "updated_at"},
+    "couriers": {"last_location", "last_seen_at"},
+    "cart_items": {"quantity", "added_at", "options"},
+}
+
 
 class Index:
     """One btree index with a collatable key, and the SQL to probe it."""
@@ -126,6 +140,11 @@ class Index:
 
     def where_pred(self) -> str:
         return f" AND ({self.pred})" if self.pred else ""
+
+    def live_columns(self) -> set[str]:
+        """Columns in the key or predicate that the load test updates."""
+        words = set(re.findall(r"[a-z_][a-z0-9_]*", " ".join([*self.exprs, self.pred or ""]).lower()))
+        return LIVE_COLUMNS.get(self.table, set()) & words
 
     def describe(self) -> dict:
         return {"index": self.name, "table": self.table, "keys": self.exprs, "collations": self.colls,
@@ -324,35 +343,24 @@ class Validator:
         if not id_max:
             out["verdict"], out["note"] = "skipped", "table is empty"
             return out
-        keys = ", ".join(ix.key(k) for k in range(len(ix.exprs)))
-        # Probe rows, sampled by primary key on the reference database.
+        eq = " AND ".join(f"{ix.key(k)} = %s::{ix.types[k]}" for k in range(len(ix.exprs)))
+        lookup = f"SELECT array_agg(id ORDER BY id) FROM {ix.qtable} WHERE {eq} AND id <= %s{ix.where_pred()}"
+        if not present.get(ref):
+            out["verdict"], out["note"] = "skipped", f"index not on {ref}"
+            return out
+        # Keys the load test updates can legitimately differ between the two
+        # databases (live writes, replication lag, writes resumed on Render),
+        # so such indexes are probed with each database's own rows and not
+        # compared across.
+        live = ix.live_columns()
+        out["live_columns"] = sorted(live)
         try:
-            sample = await _rows(conns[ref], f"SELECT id, {', '.join(f'({ix.key(k)})::text AS k{k}' for k in range(len(ix.exprs)))} "
-                                             f"FROM {ix.qtable} WHERE id = ANY(%s){ix.where_pred()}",
-                                 [random.sample(range(1, id_max + 1), min(id_max, probes * 6))])
+            shared = None if live else await self._probes(conns[ref], ix, id_max, probes)
         except psycopg.Error as e:
             out["verdict"], out["note"] = "error", f"sampling failed: {str(e).splitlines()[0]}"
             return out
-        sample = [r for r in sample if all(v is not None for v in r[1:])]
-        random.shuffle(sample)
-        eq = " AND ".join(f"{ix.key(k)} = %s::{ix.types[k]}" for k in range(len(ix.exprs)))
-        lookup = f"SELECT array_agg(id ORDER BY id) FROM {ix.qtable} WHERE {eq} AND id <= %s{ix.where_pred()}"
-        count_q = (f"SELECT count(*) FROM (SELECT 1 FROM {ix.qtable} WHERE {eq}{ix.where_pred()} LIMIT 2001) x")
-        chosen = []
-        if present.get(ref):
-            for row in sample:
-                if len(chosen) >= probes:
-                    break
-                try:
-                    n = (await _forced(conns[ref], count_q, list(row[1:])))[0][0]
-                except psycopg.Error:
-                    continue
-                if n <= 2000:  # skip very common values: keep every probe cheap
-                    chosen.append(row)
-        else:
-            out["verdict"], out["note"] = "skipped", f"index not on {ref}"
-            return out
-        out["probes"] = [list(r[1:]) for r in chosen]
+        if shared:
+            out["probes"] = [list(r[1:]) for r in shared[1]]
         lookups: dict[str, list] = {}
         for n, conn in conns.items():
             d = out["per_db"][n]
@@ -360,6 +368,7 @@ class Validator:
                 d["note"] = "index missing" if not d["present"] else "index invalid"
                 continue
             try:
+                sample, chosen = shared or await self._probes(conn, ix, id_max, probes)
                 if chosen:
                     d["plan"] = await _explain(conn, lookup, [*chosen[0][1:], id_max])
                 found, results = 0, []
@@ -369,12 +378,12 @@ class Validator:
                     results.append(_hash(ids))
                 d["roundtrip"] = {"found": found, "probes": len(chosen)}
                 lookups[n] = results
-                d["windows"] = await self._windows(conn, ix, chosen[:windows] or sample[:windows])
-                d["distinct"] = await self._distinct(conn, ix)
+                d["windows"] = await self._windows(conn, ix, chosen[:windows] or sample[:windows], id_max)
+                d["distinct"] = await self._distinct(conn, ix, id_max)
             except psycopg.Error as e:
                 d["error"] = str(e).splitlines()[0][:300]
         # Cross-database comparison.
-        if len(lookups) == 2:
+        if len(lookups) == 2 and not live:
             a, b = list(lookups)
             same = sum(x == y for x, y in zip(lookups[a], lookups[b]))
             out["cross"]["equality"] = {"matched": same, "probes": len(lookups[a])}
@@ -396,7 +405,30 @@ class Validator:
         out["verdict"], out["note"] = self._index_verdict(out, ix)
         return out
 
-    async def _windows(self, conn, ix: Index, starts: list) -> dict:
+    async def _probes(self, conn, ix: Index, id_max: int, probes: int) -> tuple[list, list]:
+        """(sample, chosen): rows sampled by primary key with their key values as
+        text, and up to `probes` of them whose values match at most 2,000 rows,
+        so every lookup stays cheap."""
+        cols = ", ".join(f"({ix.key(k)})::text AS k{k}" for k in range(len(ix.exprs)))
+        sample = await _rows(conn, f"SELECT id, {cols} FROM {ix.qtable} WHERE id = ANY(%s){ix.where_pred()}",
+                             [random.sample(range(1, id_max + 1), min(id_max, probes * 6))])
+        sample = [r for r in sample if all(v is not None for v in r[1:])]
+        random.shuffle(sample)
+        eq = " AND ".join(f"{ix.key(k)} = %s::{ix.types[k]}" for k in range(len(ix.exprs)))
+        count_q = f"SELECT count(*) FROM (SELECT 1 FROM {ix.qtable} WHERE {eq}{ix.where_pred()} LIMIT 2001) x"
+        chosen = []
+        for row in sample:
+            if len(chosen) >= probes:
+                break
+            try:
+                n = (await _forced(conn, count_q, list(row[1:])))[0][0]
+            except psycopg.Error:
+                continue
+            if n <= 2000:
+                chosen.append(row)
+        return sample, chosen
+
+    async def _windows(self, conn, ix: Index, starts: list, id_max: int) -> dict:
         """Index-ordered windows vs. the server's own sort of the same rows."""
         nk = len(ix.exprs)
         # Aliased: a bare name in ORDER BY would otherwise bind to the ::text output column.
@@ -406,7 +438,9 @@ class Validator:
         else:
             cond = f"({', '.join(ix.key(k) for k in range(nk))}) >= ({', '.join(f'%s::{t}' for t in ix.types)})"
         order = ", ".join(ix.order(k) for k in range(nk))
-        q = f"SELECT {cols} FROM {ix.qtable} WHERE {cond}{ix.where_pred()} ORDER BY {order} LIMIT 200"
+        # Seeded rows only: rows the load test inserts would shift the windows.
+        q = (f"SELECT {cols} FROM {ix.qtable} WHERE {cond}{ix.where_pred()} AND id <= {int(id_max)} "
+             f"ORDER BY {order} LIMIT 200")
         plan = await _explain(conn, q, list(starts[0][1:]), no_sort=True) if starts else None
         ok_all, samples = True, []
         for s in starts:
@@ -429,11 +463,12 @@ class Validator:
                             "keys": [r[0] if nk == 1 else list(r) for r in rows[:12]]})
         return {"ok": ok_all, "checked": len(samples), "plan": plan, "samples": samples}
 
-    async def _distinct(self, conn, ix: Index, limit: int = 60) -> dict:
-        """The first distinct values of the leading key, read in index order with
-        a loose index scan (one index probe per value), checked against the
-        server's own sort."""
-        k, pred, order = ix.key(0), ix.where_pred(), ix.order(0)
+    async def _distinct(self, conn, ix: Index, id_max: int, limit: int = 60) -> dict:
+        """The first distinct values of the leading key among seeded rows, read in
+        index order with a loose index scan (one index probe per value), checked
+        against the server's own sort."""
+        k, order = ix.key(0), ix.order(0)
+        pred = f"{ix.where_pred()} AND id <= {int(id_max)}"
         gt = "~>~" if ix.opcs[0].endswith("pattern_ops") else ">"
         q = (f"WITH RECURSIVE r(v, n) AS ("
              f"(SELECT {k}, 1 FROM {ix.qtable} WHERE {k} IS NOT NULL{pred} ORDER BY {order} LIMIT 1) "
@@ -455,6 +490,9 @@ class Validator:
 
     def _index_verdict(self, out: dict, ix: Index) -> tuple[str, str]:
         problems, notes = [], []
+        if out.get("live_columns") and len(out["per_db"]) == 2:
+            notes.append(f"keyed on {', '.join(out['live_columns'])}, which the load test updates, so it's checked "
+                         f"on each database with that database's own rows and not compared across")
         for n, d in out["per_db"].items():
             lbl = self.targets[n].label
             if d.get("error"):
@@ -618,7 +656,6 @@ class Validator:
 
 def _norm(d: str) -> str:
     """Index definitions minus schema qualification, which differs between hosts."""
-    import re
     return re.sub(r"\b(public|heroku_ext)\.", "", d)
 
 

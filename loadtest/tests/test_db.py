@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import psycopg
@@ -68,18 +69,91 @@ def test_same_rows_under_both_collations(seeded):
         assert none == ["audit_events", "courier_pings", "page_views"]
 
 
-def test_rerun_resumes_and_changes_nothing(seeded):
+def test_resume_changes_nothing(seeded):
     before = counts(seeded["heroku"])
-    out = seed(DBS["heroku"][0])
+    out = seed(DBS["heroku"][0], "--resume")
+    assert "clear:" not in out
     assert "every chunk is already loaded" in out
     assert "indexes and finalize already done" in out
     assert counts(seeded["heroku"]) == before
 
 
-def test_other_settings_are_refused_without_reset(seeded):
-    r = subprocess.run([sys.executable, str(SEED), "--url", seeded["heroku"], "--size", "80MB"],
+def test_resume_with_other_settings_is_refused(seeded):
+    r = subprocess.run([sys.executable, str(SEED), "--url", seeded["heroku"], "--resume", "--size", "80MB"],
                        capture_output=True, text=True, timeout=120)
-    assert r.returncode != 0 and "--reset" in r.stderr + r.stdout
+    assert r.returncode != 0 and "different settings" in r.stderr + r.stdout
+
+
+def fresh_db(name: str) -> str:
+    with psycopg.connect(ADMIN, autocommit=True) as c:
+        c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        c.execute(f"CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'en_US.UTF-8' "
+                  f"LC_CTYPE 'en_US.UTF-8'")
+    return url(name)
+
+
+def objects(u: str) -> set[str]:
+    """Names of every relation, routine and type in public and bucardo that no extension owns."""
+    with psycopg.connect(u) as c:
+        return {r[0] for r in c.execute("""
+            SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname IN ('public', 'bucardo') AND c.relkind IN ('r', 'v', 'm', 'S')
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype IN ('e', 'i', 'a'))
+            UNION ALL
+            SELECT n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname IN ('public', 'bucardo')
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+            UNION ALL
+            SELECT n.nspname || '.' || t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+            WHERE n.nspname IN ('public', 'bucardo') AND t.typtype IN ('d', 'e')
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')""").fetchall()}
+
+
+def test_every_run_starts_from_an_empty_database():
+    """A run without --resume drops whatever is in the schema (and Bucardo's
+    schema and triggers), keeps the extensions, and seeds from scratch."""
+    u = fresh_db("lt_clear")
+    seed("lt_clear", "--size", "10MB", "--seed", "4")
+    seeded_objects, before = objects(u), checksums(u)
+    with psycopg.connect(u, autocommit=True) as c:
+        # Leftovers: an older seed.sql-style table, a view, a sequence, types,
+        # a function, and what pg-migrate's Bucardo leaves on a source.
+        c.execute("CREATE TABLE customers (id int PRIMARY KEY, name text, attrs hstore)")
+        c.execute("INSERT INTO customers VALUES (1, 'Zoë', 'tier=>gold')")
+        c.execute("CREATE VIEW customer_names AS SELECT name FROM customers")
+        c.execute("CREATE SEQUENCE stray_seq")
+        c.execute("CREATE TYPE mood AS ENUM ('ok', 'meh')")
+        c.execute("CREATE DOMAIN positive AS int CHECK (VALUE > 0)")
+        c.execute("CREATE TYPE cents_range AS RANGE (subtype = int)")  # brings a multirange and constructors
+        c.execute("CREATE FUNCTION stray_fn(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'")
+        c.execute("CREATE SCHEMA bucardo")
+        c.execute("CREATE TABLE bucardo.delta_public_users (id bigint)")
+        c.execute("CREATE FUNCTION bucardo.delta_public_users() RETURNS trigger LANGUAGE plpgsql "
+                  "AS 'BEGIN RETURN NULL; END'")
+        c.execute("CREATE TRIGGER bucardo_delta AFTER INSERT ON users FOR EACH ROW "
+                  "EXECUTE FUNCTION bucardo.delta_public_users()")
+        c.execute("ALTER TABLE page_views ADD COLUMN mig_id bigint")  # pg-migrate's replication key
+        exts = c.execute("SELECT array_agg(extname ORDER BY extname) FROM pg_extension").fetchone()[0]
+    assert objects(u) > seeded_objects
+    out = seed("lt_clear", "--size", "10MB", "--seed", "4")
+    assert "clear: dropping" in out and "schema bucardo" in out
+    assert objects(u) == seeded_objects
+    with psycopg.connect(u) as c:
+        assert c.execute("SELECT to_regnamespace('bucardo')").fetchone()[0] is None
+        assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'bucardo_delta'").fetchone()[0] == 0
+        assert c.execute("SELECT array_agg(extname ORDER BY extname) FROM pg_extension").fetchone()[0] == exts
+    assert checksums(u) == before  # same seed, same rows
+
+
+def test_clearing_refuses_while_another_seed_is_connected():
+    u = fresh_db("lt_busy")
+    seed("lt_busy", "--size", "5MB")
+    before = objects(u)
+    with psycopg.connect(u, application_name="pgload-seed"):
+        r = subprocess.run([sys.executable, str(SEED), "--url", u, "--size", "5MB"],
+                           capture_output=True, text=True, timeout=120)
+    assert r.returncode != 0 and "--resume" in r.stderr + r.stdout
+    assert objects(u) == before
 
 
 def checksums(u: str) -> dict:
@@ -89,18 +163,24 @@ def checksums(u: str) -> dict:
                              f"'')) FROM {t} x").fetchone() for t in COLUMNS}
 
 
-def test_same_command_on_several_machines():
-    """Three copies of one command, started together, split the load between
-    them, and the result is the same database a single run builds."""
-    args = ["--size", "30MB", "--seed", "5", "--rows-per-chunk", "2000", "--workers", "2"]
-    with psycopg.connect(ADMIN, autocommit=True) as c:
-        for db in ("lt_many", "lt_one"):
-            c.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
-            c.execute(f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'en_US.UTF-8' "
-                      f"LC_CTYPE 'en_US.UTF-8'")
-    seed("lt_one", *args)
-    procs = [subprocess.Popen([sys.executable, str(SEED), "--url", url("lt_many"), *args],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(3)]
+def test_one_seed_and_two_joiners_share_the_load():
+    """One seed, joined by two --resume processes on "other machines", splits
+    the load, and the result is the same database a single run builds."""
+    args = ["--seed", "5", "--rows-per-chunk", "1500", "--workers", "2"]
+    many, one = fresh_db("lt_many"), fresh_db("lt_one")
+    seed("lt_one", "--size", "40MB", *args)
+    first = subprocess.Popen([sys.executable, str(SEED), "--url", many, "--size", "40MB", *args],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # Join once the first has stored its plan, as a second machine would.
+    for _ in range(300):
+        with psycopg.connect(many) as c:
+            if c.execute("SELECT to_regclass('loadtest_meta')").fetchone()[0] and \
+                    c.execute("SELECT count(*) FROM loadtest_meta WHERE key = 'plan'").fetchone()[0]:
+                break
+        time.sleep(0.1)
+    procs = [first] + [subprocess.Popen([sys.executable, str(SEED), "--url", many, "--resume", *args],
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                       for _ in range(2)]
     outs = [p.communicate(timeout=600)[0] for p in procs]
     assert all(p.returncode == 0 for p in procs), outs
     loaded = [int(m.group(1).replace(",", "")) if (m := re.search(r"this process loaded ([\d,]+) of", o)) else 0
@@ -109,7 +189,7 @@ def test_same_command_on_several_machines():
     assert sum(loaded) == total, (loaded, total)  # every chunk loaded exactly once
     assert sum(n > 0 for n in loaded) >= 2, loaded  # and the work was shared
     assert sum("index: done" in o for o in outs) == 1, outs  # one process built the indexes
-    assert checksums(url("lt_many")) == checksums(url("lt_one"))
+    assert checksums(many) == checksums(one)
 
 
 async def open_targets(seeded) -> dict:
@@ -162,6 +242,31 @@ async def test_validation_across_collations(seeded):
     # parity: every sampled window matches (nothing wrote to either database
     # except the writes in test_every_query_runs, which touch few rows)
     assert s["parity"]["tables"] == 14
+
+
+async def test_validation_ignores_what_live_writes_change(seeded):
+    """Writes on one side only (traffic after cutover, or replication lag) change
+    keys the load test updates and add rows. That isn't an index problem."""
+    with psycopg.connect(seeded["render"], autocommit=True) as c:
+        c.execute("UPDATE users SET last_seen_at = now() - interval '1 hour' * (id % 50) WHERE status <> 'active'")
+        c.execute("UPDATE payments SET status = 'captured' WHERE status IN ('pending', 'failed')")
+        # New users with names that already exist: they land inside index windows.
+        c.execute("INSERT INTO users (email, username, full_name, locale, region_id, status, signup_at) "
+                  "SELECT 'drift+' || id || '@example.com', 'drift_' || id, full_name, locale, region_id, status, "
+                  "now() FROM users WHERE id <= 2000")
+    ts = await open_targets(seeded)
+    try:
+        res = await Validator(ts, "public").run(parity=False, probes=8, windows=3)
+    finally:
+        for t in ts.values():
+            await t.close()
+    by_name = {i["index"]: i for i in res["indexes"]}
+    assert res["summary"]["indexes"]["fail"] == 0, [(i["index"], i["note"]) for i in res["indexes"]
+                                                    if i["verdict"] == "fail"]
+    assert by_name["users_full_name_c_idx"]["verdict"] == "pass"
+    assert by_name["users_inactive_idx"]["live_columns"] == ["last_seen_at"]
+    assert by_name["payments_status_created_idx"]["live_columns"] == ["status"]
+    assert "load test updates" in by_name["users_inactive_idx"]["note"]
 
 
 async def test_validation_catches_an_index_out_of_collation_order(seeded):

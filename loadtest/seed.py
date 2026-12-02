@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """Fill a database with the load-test schema and fuzzed data, at any size.
 
-    python loadtest/seed.py --url "$DATABASE_URL" --size 50GB
-    python loadtest/seed.py --size 500GB --dry-run        # show the plan only
+    python loadtest/seed.py --url "$DATABASE_URL" --size 50GB    # clear, then seed
+    python loadtest/seed.py --url "$DATABASE_URL" --resume       # continue, or join
+    python loadtest/seed.py --size 500GB --dry-run               # show the plan only
+
+Every run without --resume CLEARS THE DATABASE FIRST: it drops everything in
+--schema (tables, views, sequences, functions, types; extensions such as
+hstore and postgis stay) and pg-migrate's bucardo schema. It refuses while
+another seed.py is connected, and gives up rather than wait over 30 seconds
+for locks held by other sessions.
 
 The size is a target for the whole schema on disk, indexes included; the
 script turns it into row counts (see --dry-run) and prints the real size at
@@ -10,15 +17,15 @@ the end. Data is generated here, in Python, and streamed with COPY by
 --workers processes. It's deterministic: the same --seed and --size always
 produce the same rows.
 
-Safe to interrupt. Run the same command again and it resumes: every chunk
-commits together with its row in loadtest_seed_progress. The plan is stored
-in the database, so a resume doesn't need --size again.
+Safe to interrupt: every chunk commits together with its row in
+loadtest_seed_progress, and --resume carries on where the load stopped. The
+plan is stored in the database, so --resume doesn't need --size.
 
 For very large sizes, run it close to the database (same region) on a
-machine with many cores. To use several machines, run the same command on
-each, whenever you like: they split the chunks between them as they go, all
-keep loading until the last chunk is in, and then one of them builds the
-indexes while the others stop.
+machine with many cores. To add machines, start one seed normally, then run
+--resume on the others: they split the chunks between them as they go, all
+keep loading until the last chunk is in, and one of them builds the indexes
+while the others stop.
 """
 
 from __future__ import annotations
@@ -52,7 +59,10 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", default=os.environ.get("DATABASE_URL"),
                    help="postgres:// URL (default: $DATABASE_URL)")
-    p.add_argument("--size", help="target size on disk, e.g. 2GB, 50GB, 500GB. Needed for a new database.")
+    p.add_argument("--size", help="target size on disk, e.g. 2GB, 50GB, 500GB. Clears the database and seeds it.")
+    p.add_argument("--resume", action="store_true",
+                   help="continue the seed already in the database, or join it from another machine. "
+                        "Never deletes anything.")
     p.add_argument("--schema", default=os.environ.get("LOADTEST_SCHEMA", "public"),
                    help="schema for the tables (default public)")
     p.add_argument("--seed", type=int, default=1, help="random seed (default 1)")
@@ -70,8 +80,6 @@ def main() -> None:
     p.add_argument("--no-validate-fks", dest="validate_fks", action="store_false",
                    help="leave foreign keys NOT VALID (skips a full scan per foreign key)")
     p.add_argument("--dry-run", action="store_true", help="print the plan for --size and exit")
-    p.add_argument("--reset", action="store_true", help="drop the load-test tables first (needs --yes)")
-    p.add_argument("--yes", action="store_true", help="confirm --reset")
     args = p.parse_args()
     if not args.dry_run and not args.url:
         p.error("--url or DATABASE_URL is required")

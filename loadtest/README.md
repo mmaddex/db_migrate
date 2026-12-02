@@ -43,8 +43,20 @@ the views calls an extension function, so they load on Render whether
 ```bash
 pip install -r loadtest/requirements.txt
 python loadtest/seed.py --size 500GB --dry-run                   # the plan, no database
-python loadtest/seed.py --url "$HEROKU_DATABASE_URL" --size 20GB  # create and fill
+python loadtest/seed.py --url "$HEROKU_DATABASE_URL" --size 20GB  # clear, then fill
+python loadtest/seed.py --url "$HEROKU_DATABASE_URL" --resume     # continue an interrupted seed
 ```
+
+**Every run without `--resume` clears the database first.** It drops
+everything in the target schema (`--schema`, default `public`): tables, views,
+materialized views, sequences, functions and types, whoever's they are, such
+as `seed.sql`'s tables or the `mig_id` keys pg-migrate added. It also drops
+pg-migrate's `bucardo` schema, and with it Bucardo's triggers. Extensions
+(`hstore`, `postgis`) and what they own stay. It all happens in one
+transaction, so a failure drops nothing. It refuses to start while another
+`seed.py` is connected, and gives up if other sessions (the load-test app,
+Bucardo, an open transaction) hold locks for more than 30 seconds. `--resume`
+never deletes anything.
 
 `--size` is the target for the whole schema on disk, indexes included. The
 script turns it into row counts, everything scaling with the number of users.
@@ -65,8 +77,9 @@ total               2,734,807,314     500.0 GB
 
 What it does, in four phases (`--phase` runs one):
 
-1. **schema**: creates `hstore` and `postgis` where the platform puts them,
-   then the tables, and stores the plan in `loadtest_meta`.
+1. **schema**: clears the database (above), creates `hstore` and `postgis`
+   where the platform puts them, then the tables, and stores the plan in
+   `loadtest_meta`. `--resume` skips this phase.
 2. **load**: `--workers` processes (default: one per CPU) generate rows and
    stream them with `COPY`. Work is split into chunks of about 100,000 rows;
    each chunk commits in one transaction together with its row in
@@ -79,10 +92,10 @@ What it does, in four phases (`--phase` runs one):
    refreshes the materialized view, and records the seeded id ranges and real
    table sizes in `loadtest_meta`. It prints real against expected sizes.
 
-**Interrupt it whenever you like.** Run the same command again and it picks up
-at the first unfinished chunk; the plan comes from the database, so `--size`
-isn't needed again. Asking for a different plan on a seeded database is
-refused unless you add `--reset --yes`, which drops the load-test tables.
+**Interrupt it whenever you like.** `seed.py --resume` picks up at the first
+unfinished chunk. The plan comes from the database, so `--size` isn't needed;
+`--resume` with different settings is refused. Running the original command
+again, without `--resume`, clears the database and starts over.
 
 **Deterministic.** A row depends only on `--seed`, the plan, and which chunk it
 is in, and every cross-table reference is computed rather than looked up. Two
@@ -92,19 +105,23 @@ check this.
 
 **More machines.** One machine with many cores is usually enough: past a
 point the database, not the generator, sets the pace. If the generator is
-the limit, run the same command on more machines, at any time:
+the limit, start the seed on one machine and join it from others, at any time
+after it has started:
 
 ```bash
-seed.py --url "$URL" --size 500GB --workers 16    # on every machine
+seed.py --url "$URL" --size 500GB --workers 16    # first machine: clears, then seeds
+seed.py --url "$URL" --resume --workers 16        # every other machine: joins
 ```
 
-They coordinate through the database with advisory locks. Schema creation
-and storing the plan take turns. Each process claims a chunk for the length
-of its transaction and skips chunks other processes hold, so nothing is
-loaded twice and nobody waits. Every process keeps going until the last chunk
-is in. A chunk a dead process was loading rolls back and is picked up by the
-others. Then one process builds the indexes and finalizes, and the rest
-stop. `--reset` refuses to run while another `seed.py` is connected.
+They coordinate through the database with advisory locks. Clearing, schema
+creation and storing the plan happen under one lock, so a joining process
+never sees a half-built schema. Each process claims a chunk for the length of
+its transaction and skips chunks other processes hold, so nothing is loaded
+twice and nobody waits. Every process keeps going until the last chunk is in.
+A chunk a dead process was loading rolls back and is picked up by the others.
+Then one process builds the indexes and finalizes, and the rest stop. Running
+the first command on a second machine by mistake is refused, since it would
+clear the load in progress.
 
 **Shape.** `--shape NAME=VALUE` changes ratios, e.g. `orders_per_user=10`,
 `page_views_per_user=40` (bigger no-index tables, a heavier key backfill for
@@ -230,7 +247,9 @@ exactly that index to fail.
 
 ## A cutover rehearsal
 
-1. **Seed Heroku**: `seed.py --url "$HEROKU_DATABASE_URL" --size ...`.
+1. **Seed Heroku**: `seed.py --url "$HEROKU_DATABASE_URL" --size ...`. It
+   clears the database first, so the same command resets Heroku for the next
+   rehearsal, including Bucardo's leftovers and pg-migrate's replication keys.
 2. **Start traffic.** Deploy the app, point it at Heroku, and dial the rate,
    writes on. Leave it running throughout.
 3. **Prepare Render with pg-migrate** (docs/runbook.md). Use the **Add to
@@ -275,6 +294,9 @@ LOADTEST_TEST_URL=postgresql://postgres:pw@127.0.0.1:5432/postgres python -m pyt
 With `LOADTEST_TEST_URL` (a superuser on a server with PostGIS and the
 en_US.UTF-8 and C.UTF-8 locales, such as the `postgis/postgis` image) the
 tests also seed two databases with different collations, check they hold the
-same rows, rerun the seed as a no-op, run three copies of one seed at once
-and compare the result with a single run, run every query on both, and run
-the validator, including the corrupted-index case. CI runs them all.
+same rows, check that `--resume` changes nothing and that a fresh run clears
+leftovers (including a fake Bucardo setup) but keeps the extensions, join one
+seed with two `--resume` processes and compare the result with a single run,
+run every query on both, and run the validator: with one side drifted the way
+live writes drift it, and with a corrupted index it must catch. CI runs them
+all.
