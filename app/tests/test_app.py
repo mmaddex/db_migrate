@@ -235,6 +235,23 @@ async def test_create_sandbox_needs_image_then_passes_env(database_url):
         assert sb["env"]["RENDER_SUPERUSER_PASSWORD"] == stored["render_superuser_password"]
         assert sb["env"]["RENDER_SUPERUSER_VERIFIER"] == stored["render_superuser_verifier"]
         assert "RENDER_SUPERUSER_PASSWORD=" in uploads[0][3]
+        # Unset on the web service: the sandbox keeps its own default.
+        assert "KEYS_DISK_WARN_PERCENT" not in sb["env"]
+
+
+async def test_create_sandbox_passes_the_keys_disk_warning_threshold(database_url):
+    ops = FakeOps()
+    ops.exec_handler = lambda sid, cmd: ExecResult(0, "root\nx86_64\nPG_MAJOR=17\n" if cmd.startswith("id") else "", "")
+    async with running(make_cfg(database_url, keys_disk_warn_percent="2.5"), ops) as (app, c):
+        await create(c)
+        await app.state.store.upsert_image("0123456789ab", ref="ghcr.io/acme/pg-migrate:0123456789ab",
+                                           image_id="sbb-ready", state="ready")
+        await c.post("/api/migrations/acme/actions/create_sandbox", json={})
+        await wait_for("sandbox", lambda: _sandbox_set(c), 10)
+        sb = next(iter(ops.sandboxes.values()))
+        assert sb["env"]["KEYS_DISK_WARN_PERCENT"] == "2.5"
+        uploads = [call for call in ops.calls if call[0] == "copy_to"]
+        assert "KEYS_DISK_WARN_PERCENT=2.5\n" in uploads[0][3]
 
 
 def _verifier_matches(verifier: str, password: str) -> bool:

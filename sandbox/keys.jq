@@ -4,7 +4,8 @@
 #
 #   jq -n --argjson src <keys.sql on Heroku> --argjson dst_added <.added on Render>
 #         --argjson nulls <{table: "t"|"f"|"timeout"|"error"}>
-#         --argjson src_major <Heroku's major> --argjson min_major <PG_MIN_MAJOR> -f keys.jq
+#         --argjson src_major <Heroku's major> --argjson min_major <PG_MIN_MAJOR>
+#         --arg disk_warn_pct <KEYS_DISK_WARN_PERCENT> -f keys.jq
 #
 # Identifiers and literals in the input are already quoted by Postgres.
 # Nothing volatile (row counts, sizes) goes into the SQL text: keys.sh
@@ -177,11 +178,19 @@ def drop_one:
    | group_by([.table, .col])
    | map(.[0] + {indexes: ([ .[].indexes[] ] | unique)})) as $added
 | ([ $auto[].disk_needed ] | add) as $disk_needed
+| $src.database_bytes as $db_bytes
+| ($disk_warn_pct | tonumber) as $warn_pct
+# Warn about the free disk only when it's at least $warn_pct percent of the
+# database's size (KEYS_DISK_WARN_PERCENT), and report it as INFO below that.
+# Without the database's size, warn.
+| ($disk_needed != null and ($db_bytes == null or $disk_needed * 100 >= $db_bytes * $warn_pct)) as $disk_warn
 | {
     tables: [ $needs[] | {table, reason, manual, owner_ok, rows, size, update_triggers,
                           col, sequence: .seq, index: .idx_q,
                           disk_needed: (if .manual == null then (disk_needed | pretty) else null end)} ],
     disk_needed: (if $disk_needed == null then null else $disk_needed | pretty end),
+    disk_warn: $disk_warn,
+    database_size: (if $db_bytes == null then null else $db_bytes | pretty end),
     keyed: [ $keyed[] | {table, index: .key.index, columns: .key.columns, nullable: .key.nullable,
                          added: .key.marked, nulls: $nulls[.table]} ],
     added: $added,
@@ -228,9 +237,15 @@ def drop_one:
       + [ $manual[] | select(.manual != $too_old_text)
           | {level: "WARN", text: "\(.table): no SQL generated, because \(.manual)"} ]
       + (if $disk_needed == null then [] else
-          [{level: "WARN", text: ("adding the replication keys needs up to about \($disk_needed | pretty) of free disk on Heroku ("
-              + ([ $auto[] | "\(.table) \(.disk_needed | pretty)" ] | join(", "))
-              + "), plus room for the WAL it writes. Check the Heroku plan's disk headroom first")}]
+          ("adding the replication keys needs up to about \($disk_needed | pretty) of free disk on Heroku ("
+           + ([ $auto[] | "\(.table) \(.disk_needed | pretty)" ] | join(", ")) + ")") as $text
+          | if $disk_warn then
+              [{level: "WARN", text: ($text + ", plus room for the WAL it writes. "
+                  + (if $db_bytes == null then "Check" else "The database is \($db_bytes | pretty): check" end)
+                  + " that the Heroku plan's storage limit (heroku pg:info) leaves room for both")}]
+            else
+              [{level: "INFO", text: ($text + ", less than KEYS_DISK_WARN_PERCENT (\($warn_pct)%) of the database's \($db_bytes | pretty)")}]
+            end
          end)
       + [ $auto[] | select(.owner_ok | not)
           | {level: "WARN", text: "\(.table): the Heroku role doesn't own it or can't create objects in its schema, so its owner must run the SQL"} ]

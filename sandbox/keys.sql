@@ -17,7 +17,11 @@
 --
 -- "added": every column pg-migrate added (found by its comment), with the
 -- indexes on exactly that column.
+--
+-- "database_bytes": the database's size, which keys.sh compares the free disk
+-- the backfill needs with.
 SELECT json_build_object(
+  'database_bytes', pg_database_size(current_database()),
   'tables', (
     SELECT coalesce(json_agg(row_to_json(x) ORDER BY x.sort), '[]')
     FROM (

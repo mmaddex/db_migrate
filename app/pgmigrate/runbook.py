@@ -350,6 +350,8 @@ class Engine:
             env["RENDER_SUPERUSER_VERIFIER"] = s["render_superuser_verifier"]
         if s.get("slack_webhook_url"):
             env["SLACK_WEBHOOK_URL"] = s["slack_webhook_url"]
+        if self.cfg.keys_disk_warn_percent:
+            env["KEYS_DISK_WARN_PERCENT"] = self.cfg.keys_disk_warn_percent
         return env
 
     async def do_create_sandbox(self, ctx: Ctx, action: Action) -> int:

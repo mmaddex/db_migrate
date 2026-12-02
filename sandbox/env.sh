@@ -93,8 +93,12 @@ umask 022
 : "${CUTOVER_KICK_TIMEOUT:=0}"
 # How long start_sync.sh waits for Bucardo to validate the sync and run it.
 : "${SYNC_START_TIMEOUT:=600}"
+# keys.sh warns about the free disk adding replication keys takes on Heroku
+# only from this percentage of the database's size (a number, 0 = always).
+: "${KEYS_DISK_WARN_PERCENT:=5}"
 export SYNC_NAME SCHEMAS PGCONNECT_TIMEOUT PGAPPNAME WATCHDOG_INTERVAL \
-  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT
+  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
+  KEYS_DISK_WARN_PERCENT
 
 # Locale for tools; C.UTF-8 always exists in Debian.
 LC_ALL="${LC_ALL:-C.UTF-8}"

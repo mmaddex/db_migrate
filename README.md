@@ -44,6 +44,11 @@ Everything runs on Render; nothing runs on your laptop:
    long a migration sandbox waits with no step running before it suspends.
    See Suspending between steps below.
 
+   `KEYS_DISK_WARN_PERCENT` (default `5`) sets when preflight warns about the
+   free disk that adding replication keys takes on Heroku: from that
+   percentage of the Heroku database's size. A number like `5` or `2.5`;
+   `0` always warns. It applies to sandboxes created afterwards.
+
    The image covers Postgres 14 to 18 on either side, so you don't set a
    version per migration. It holds client tools for each of
    `PG_CLIENT_MAJORS` (default `14 15 16 17 18`), and the schema step dumps
@@ -167,7 +172,9 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      without a predicate or expressions whose columns hold no NULLs. For the
      others, `keys.sh` writes SQL that adds a surrogate key without locking
      the table, filled in paced batches with a `VACUUM` after each tenth of
-     the table, and reports how much free disk it needs on Heroku. The
+     the table, and reports how much free disk it needs on Heroku. That's
+     a warning from `KEYS_DISK_WARN_PERCENT` (5%) of the database's size,
+     and an INFO line below it. The
      runbook shows it to copy into `heroku pg:psql`, or runs it, and later
      removes the key the same way. See
      [docs/runbook.md](docs/runbook.md#replication-keys).

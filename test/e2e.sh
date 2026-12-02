@@ -169,8 +169,10 @@ grep -q 'INFO:.*public.customer_tags has no primary key; Bucardo will use its un
   || { echo "$out"; fail "expected customer_tags to be keyed by its unique index"; }
 grep -q 'WARN:.*public.settings: Bucardo would use its unique index public.settings_name_idx, but some rows have NULL in (name)' <<<"$out" \
   || { echo "$out"; fail "expected the NULL-key warning for settings"; }
-grep -q 'WARN:.*adding the replication keys needs up to about [0-9.]* [kMG]B of free disk on Heroku (public.audit_log [0-9.]* [kMG]B, public.settings [0-9.]* [kMG]B)' <<<"$out" \
-  || { echo "$out"; fail "expected the free disk warning for the replication keys"; }
+# The seed database is about 23 MB and the keys need under 100 kB: less than
+# KEYS_DISK_WARN_PERCENT's default 5%, so INFO, not WARN.
+grep -q 'INFO:.*adding the replication keys needs up to about [0-9.]* [kMG]B of free disk on Heroku (public.audit_log [0-9.]* [kMG]B, public.settings [0-9.]* [kMG]B), less than KEYS_DISK_WARN_PERCENT (5%) of the database' <<<"$out" \
+  || { echo "$out"; fail "expected the free disk estimate for the replication keys as INFO"; }
 pass "blocked on public.audit_log and public.settings; customer_tags keyed by its unique index"
 grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$out" && fail "preflight output leaked a password"
 pass "no secrets in output"
@@ -180,6 +182,17 @@ sha="$(jq -r .add_sha <<<"$plan")"
 jq -e '.disk_needed != null and all(.tables[]; .disk_needed != null)' <<<"$plan" >/dev/null || fail "plan.json has no disk estimate"
 [ "$sha" = "$(mig sha256sum /var/lib/migrate/artifacts/keys/add_keys.sql | cut -d' ' -f1)" ] || fail "add_sha does not match add_keys.sql"
 pass "plan.json and add_keys.sql written"
+jq -e '.disk_warn == false and .database_size != null' <<<"$plan" >/dev/null || fail "plan.json should say the disk needed is under the threshold"
+out="$(mig env KEYS_DISK_WARN_PERCENT=0 /opt/migrate/keys.sh plan 2>&1)" || { echo "$out"; fail "keys.sh plan failed with KEYS_DISK_WARN_PERCENT=0"; }
+grep -q "^WARN: adding the replication keys needs up to about .*, plus room for the WAL it writes. The database is [0-9.]* [kMG]B: check that the Heroku plan's storage limit (heroku pg:info) leaves room for both$" <<<"$out" \
+  || { echo "$out"; fail "expected the free disk warning with KEYS_DISK_WARN_PERCENT=0"; }
+[ "$(mig jq -r .disk_warn /var/lib/migrate/artifacts/keys/plan.json)" = true ] || fail "plan.json should warn with KEYS_DISK_WARN_PERCENT=0"
+[ "$(mig jq -r .add_sha /var/lib/migrate/artifacts/keys/plan.json)" = "$sha" ] || fail "the threshold changed the SQL's hash"
+set +e
+out="$(mig env KEYS_DISK_WARN_PERCENT=5% /opt/migrate/keys.sh plan 2>&1)"; rc=$?
+set -e
+[ $rc -ne 0 ] && grep -q "KEYS_DISK_WARN_PERCENT must be a percentage like 5 or 2.5" <<<"$out" || { echo "$out"; fail "keys.sh accepted KEYS_DISK_WARN_PERCENT=5%"; }
+pass "KEYS_DISK_WARN_PERCENT=0 turns the free disk estimate into a warning; 5% is refused"
 
 step "keys.sh add puts a replication key on each, without locking the tables"
 set +e
