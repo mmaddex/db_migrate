@@ -4,7 +4,7 @@ import pytest
 
 from pgload import fuzz as F
 from pgload.gen import COLUMNS, NO_INDEX_TABLES, TASK_TABLES, TASKS, Plan, generate, order_lines
-from pgload.seeding import in_shard, index_stages, parse_size
+from pgload.seeding import index_stages, parse_size
 
 
 @pytest.fixture(scope="module")
@@ -100,13 +100,6 @@ def test_ids_are_unique_where_indexes_are_unique(plan):
     assert len({u[2] for u in users}) == len(users)
     skus = [r.split("\t")[2] for c in range(plan.chunks("merchants")) for r in generate(plan, "merchants", c)["products"]]
     assert len(set(skus)) == len(skus)
-
-
-@pytest.mark.parametrize("n", [1, 2, 3, 7])
-def test_shards_partition_the_chunks(plan, n):
-    for task in TASKS:
-        for c in range(plan.chunks(task)):
-            assert sum(in_shard(task, c, k, n) for k in range(1, n + 1)) == 1
 
 
 def test_copy_escaping():

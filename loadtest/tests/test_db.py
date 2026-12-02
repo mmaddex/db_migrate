@@ -6,6 +6,7 @@ postgis/postgis image: postgresql://postgres:pw@127.0.0.1:5432/postgres
 """
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
+from pgload.gen import COLUMNS
 from pgload.queries import ALL
 from pgload.targets import Target
 from pgload.validate import Validator
@@ -70,7 +72,7 @@ def test_rerun_resumes_and_changes_nothing(seeded):
     before = counts(seeded["heroku"])
     out = seed(DBS["heroku"][0])
     assert "every chunk is already loaded" in out
-    assert " 0 built" in out or "(0 built" in out
+    assert "indexes and finalize already done" in out
     assert counts(seeded["heroku"]) == before
 
 
@@ -78,6 +80,36 @@ def test_other_settings_are_refused_without_reset(seeded):
     r = subprocess.run([sys.executable, str(SEED), "--url", seeded["heroku"], "--size", "80MB"],
                        capture_output=True, text=True, timeout=120)
     assert r.returncode != 0 and "--reset" in r.stderr + r.stdout
+
+
+def checksums(u: str) -> dict:
+    """Row count and a hash of every column of every row, per table, in byte order."""
+    with psycopg.connect(u) as c:
+        return {t: c.execute(f"SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text COLLATE \"C\"), "
+                             f"'')) FROM {t} x").fetchone() for t in COLUMNS}
+
+
+def test_same_command_on_several_machines():
+    """Three copies of one command, started together, split the load between
+    them, and the result is the same database a single run builds."""
+    args = ["--size", "30MB", "--seed", "5", "--rows-per-chunk", "2000", "--workers", "2"]
+    with psycopg.connect(ADMIN, autocommit=True) as c:
+        for db in ("lt_many", "lt_one"):
+            c.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+            c.execute(f"CREATE DATABASE {db} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'en_US.UTF-8' "
+                      f"LC_CTYPE 'en_US.UTF-8'")
+    seed("lt_one", *args)
+    procs = [subprocess.Popen([sys.executable, str(SEED), "--url", url("lt_many"), *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(3)]
+    outs = [p.communicate(timeout=600)[0] for p in procs]
+    assert all(p.returncode == 0 for p in procs), outs
+    loaded = [int(m.group(1).replace(",", "")) if (m := re.search(r"this process loaded ([\d,]+) of", o)) else 0
+              for o in outs]
+    total = int(re.search(r"of the ([\d,]+) chunks", next(o for o in outs if "of the" in o)).group(1).replace(",", ""))
+    assert sum(loaded) == total, (loaded, total)  # every chunk loaded exactly once
+    assert sum(n > 0 for n in loaded) >= 2, loaded  # and the work was shared
+    assert sum("index: done" in o for o in outs) == 1, outs  # one process built the indexes
+    assert checksums(url("lt_many")) == checksums(url("lt_one"))
 
 
 async def open_targets(seeded) -> dict:

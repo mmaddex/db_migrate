@@ -8,7 +8,7 @@ is the complex version, for rehearsing a full pg-migrate cutover under load:
   built to make collations disagree, and three tables with no index at all.
 - **A generator** (`seed.py`): fills the schema with fuzzed rows in Python, to
   any size from a few MB to 500 GB and beyond. Deterministic, parallel,
-  resumable, and splittable across machines.
+  resumable, and able to run on several machines at once.
 - **A web app** (`pgload/`): sends a dialable rate of simple and complex
   queries at Heroku or Render, shows live Postgres stats for both, walks you
   through the cutover, and proves the indexes on Render return correct
@@ -86,19 +86,25 @@ refused unless you add `--reset --yes`, which drops the load-test tables.
 
 **Deterministic.** A row depends only on `--seed`, the plan, and which chunk it
 is in, and every cross-table reference is computed rather than looked up. Two
-seeds with the same settings are identical row for row, however they were
-split, interrupted or resumed. The tests check this.
+seeds with the same settings are identical row for row, however many
+processes loaded them and however often they were interrupted. The tests
+check this.
 
-**Splitting across machines.** For very large sizes, run the load phase as
-shards on several machines. Each shard owns a fixed set of chunks:
+**More machines.** One machine with many cores is usually enough: past a
+point the database, not the generator, sets the pace. If the generator is
+the limit, run the same command on more machines, at any time:
 
 ```bash
-seed.py --url "$URL" --size 500GB --phase schema         # once
-seed.py --url "$URL" --phase load --shard 1/3            # machine 1
-seed.py --url "$URL" --phase load --shard 2/3            # machine 2
-seed.py --url "$URL" --phase load --shard 3/3            # machine 3
-seed.py --url "$URL" --phase index && seed.py --url "$URL" --phase finalize
+seed.py --url "$URL" --size 500GB --workers 16    # on every machine
 ```
+
+They coordinate through the database with advisory locks. Schema creation
+and storing the plan take turns. Each process claims a chunk for the length
+of its transaction and skips chunks other processes hold, so nothing is
+loaded twice and nobody waits. Every process keeps going until the last chunk
+is in. A chunk a dead process was loading rolls back and is picked up by the
+others. Then one process builds the indexes and finalizes, and the rest
+stop. `--reset` refuses to run while another `seed.py` is connected.
 
 **Shape.** `--shape NAME=VALUE` changes ratios, e.g. `orders_per_user=10`,
 `page_views_per_user=40` (bigger no-index tables, a heavier key backfill for
@@ -269,5 +275,6 @@ LOADTEST_TEST_URL=postgresql://postgres:pw@127.0.0.1:5432/postgres python -m pyt
 With `LOADTEST_TEST_URL` (a superuser on a server with PostGIS and the
 en_US.UTF-8 and C.UTF-8 locales, such as the `postgis/postgis` image) the
 tests also seed two databases with different collations, check they hold the
-same rows, rerun the seed as a no-op, run every query on both, and run the
-validator, including the corrupted-index case. CI runs them all.
+same rows, rerun the seed as a no-op, run three copies of one seed at once
+and compare the result with a single run, run every query on both, and run
+the validator, including the corrupted-index case. CI runs them all.

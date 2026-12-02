@@ -10,6 +10,15 @@ Used by loadtest/seed.py; see its --help. Phases:
 Each chunk loads in one transaction that also records it in
 loadtest_seed_progress, so a chunk is either fully in or not at all. Rerun
 after an interruption and the load carries on where it stopped.
+
+Several seed.py processes, on as many machines as you like, can run the same
+command against one database at once. Advisory locks coordinate them:
+  * schema creation and plan storage take turns (pg_advisory_lock);
+  * a chunk is claimed with pg_try_advisory_xact_lock, so a process skips
+    chunks another one is loading instead of waiting, and a chunk whose
+    process died is free again and gets loaded on a later pass;
+  * every process keeps going until the last chunk is in, then one of them
+    builds the indexes and finalizes while the others stop.
 """
 
 from __future__ import annotations
@@ -17,6 +26,7 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import random
 import re
 import sys
 import threading
@@ -97,8 +107,20 @@ def put_meta(conn: psycopg.Connection, key: str, value) -> None:
 
 
 # ----------------------------------------------------------------- schema
+def schema_lock(conn: psycopg.Connection, schema: str) -> None:
+    """Serialize schema creation, plan storage and resets across seed.py
+    processes; held until the connection closes."""
+    conn.execute("SELECT pg_advisory_lock(hashtext(%s))", [lock_key(schema, "schema")])
+
+
 def drop_all(url: str, schema: str) -> None:
     with connect(url, schema) as conn:
+        schema_lock(conn, schema)
+        others = conn.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                              "AND application_name = 'pgload-seed' AND pid <> pg_backend_pid()").fetchone()[0]
+        if others:
+            raise SystemExit("--reset refused: another seed.py is connected to this database, and resetting "
+                             "would drop its work. Stop it first, and reset from one machine only.")
         for name in DROP_ORDER:
             kind = {"region_store_stats": "MATERIALIZED VIEW", "order_overview": "VIEW"}.get(name, "TABLE")
             conn.execute(sql.SQL("DROP {} IF EXISTS {} CASCADE").format(sql.SQL(kind), sql.Identifier(name)))
@@ -108,6 +130,8 @@ def drop_all(url: str, schema: str) -> None:
 
 def create_schema(url: str, schema: str) -> None:
     with psycopg.connect(url, autocommit=True, application_name="pgload-seed") as conn:
+        # Concurrent CREATE ... IF NOT EXISTS can still collide, so one at a time.
+        schema_lock(conn, schema)
         conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
         # Extensions first, under the default search_path, so they land where
         # the platform puts them (heroku_ext on Heroku) rather than in schema.
@@ -121,6 +145,7 @@ def create_schema(url: str, schema: str) -> None:
 def resolve_plan(url: str, schema: str, requested: Plan | None, *, reset: bool) -> Plan:
     """The plan already stored in the database, or the requested one stored now."""
     with connect(url, schema) as conn:
+        schema_lock(conn, schema)
         stored = get_meta(conn, "plan")
         if stored:
             stored = Plan.from_json(stored)
@@ -181,24 +206,35 @@ def _conn() -> psycopg.Connection:
     return c
 
 
-def load_chunk(task: str, chunk: int) -> tuple[str, int, int, int, float, float, str]:
-    """Generate and COPY one chunk. Returns (task, chunk, rows, bytes, gen_s, copy_s, status)."""
+def lock_key(schema: str, what: str) -> str:
+    """Text hashed into an advisory lock key, namespaced by schema."""
+    return f"pgload:{schema}:{what}"
+
+
+def load_chunk(task: str, chunk: int) -> tuple[str, int, int, int, str]:
+    """Claim, generate and COPY one chunk. Returns (task, chunk, rows, bytes, status), where
+    status is ok, busy (another process is loading it) or done (already loaded)."""
     plan = _worker["plan"]
     for attempt in range(4):
         try:
-            t0 = time.monotonic()
-            out = generate(plan, task, chunk)
-            t1 = time.monotonic()
             conn = _conn()
             nrows = nbytes = 0
             with conn.cursor() as cur:
-                # Claim the chunk. A second seed.py on the same chunk waits here,
-                # then sees the committed row and skips.
+                # Claim the chunk for this transaction. If another seed.py holds it,
+                # move on rather than wait; the lock goes when that chunk commits or
+                # fails, so a crashed process's chunks are picked up on a later pass.
+                cur.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s), %s)",
+                            [lock_key(_worker["schema"], task), chunk])
+                if not cur.fetchone()[0]:
+                    conn.rollback()
+                    return task, chunk, 0, 0, "busy"
+                # Committed before its lock was released, so this sees it.
                 cur.execute("INSERT INTO loadtest_seed_progress (task, chunk, rows, bytes) VALUES (%s, %s, 0, 0) "
                             "ON CONFLICT DO NOTHING RETURNING 1", [task, chunk])
                 if cur.fetchone() is None:
                     conn.rollback()
-                    return task, chunk, 0, 0, t1 - t0, 0.0, "skipped"
+                    return task, chunk, 0, 0, "done"
+                out = generate(plan, task, chunk)
                 for table in TASK_TABLES[task]:
                     rows = out.get(table) or []
                     if not rows:
@@ -213,7 +249,7 @@ def load_chunk(task: str, chunk: int) -> tuple[str, int, int, int, float, float,
                 cur.execute("UPDATE loadtest_seed_progress SET rows = %s, bytes = %s, done_at = now() "
                             "WHERE task = %s AND chunk = %s", [nrows, nbytes, task, chunk])
             conn.commit()
-            return task, chunk, nrows, nbytes, t1 - t0, time.monotonic() - t1, "ok"
+            return task, chunk, nrows, nbytes, "ok"
         except (psycopg.OperationalError, psycopg.errors.SerializationFailure) as e:
             try:
                 if _worker.get("conn") is not None:
@@ -230,22 +266,16 @@ def _call(args):
     return load_chunk(*args)
 
 
-def in_shard(task: str, chunk: int, k: int, n: int) -> bool:
-    """Whether shard k of n owns a chunk. Fixed by (task, chunk) alone, so
-    shards started at different times never overlap or leave gaps."""
-    return (chunk + TASKS.index(task)) % n == k - 1
-
-
-def pending_chunks(url: str, schema: str, plan: Plan, shard: tuple[int, int]) -> list[tuple[str, int]]:
+def pending_chunks(url: str, schema: str, plan: Plan) -> list[tuple[str, int]]:
+    """Every chunk not loaded yet, tasks interleaved, starting at a random point
+    so processes started together don't all try the same chunks first."""
     with connect(url, schema) as conn:
         done = {(t, c) for t, c in conn.execute(
             "SELECT task, chunk FROM loadtest_seed_progress WHERE done_at IS NOT NULL").fetchall()}
-    k, n = shard
     # Interleave tasks so every table grows from the start, and big tasks
     # don't leave a long single-table tail: each step takes the task with the
     # largest share of its chunks still to go.
-    queues = {t: [c for c in range(plan.chunks(t)) if (t, c) not in done and in_shard(t, c, k, n)]
-              for t in TASKS}
+    queues = {t: [c for c in range(plan.chunks(t)) if (t, c) not in done] for t in TASKS}
     idx = {t: 0 for t in TASKS}
     order = []
     while True:
@@ -255,43 +285,69 @@ def pending_chunks(url: str, schema: str, plan: Plan, shard: tuple[int, int]) ->
         best = max(live, key=lambda t: (len(queues[t]) - idx[t]) / plan.chunks(t))
         order.append((best, queues[best][idx[best]]))
         idx[best] += 1
-    return order
+    k = random.randrange(len(order)) if order else 0
+    return order[k:] + order[:k]
 
 
-def load(url: str, schema: str, plan: Plan, *, workers: int, shard: tuple[int, int] = (1, 1)) -> None:
-    todo = pending_chunks(url, schema, plan, shard)
+def load(url: str, schema: str, plan: Plan, *, workers: int) -> None:
+    """Load every chunk not loaded yet. Any number of seed.py processes, on any
+    machines, can run this against the same database at once: each claims
+    chunks as it goes, and all of them return when the last chunk is in."""
+    todo = pending_chunks(url, schema, plan)
     total_chunks = sum(plan.chunks(t) for t in TASKS)
     if not todo:
         log("load: every chunk is already loaded")
         return
     weights = {t: sum(plan.expected_bytes()[x] for x in TASK_TABLES[t]) / plan.chunks(t) for t in TASKS}
-    total_w = sum(weights[t] for t, _ in todo)
-    log(f"load: {len(todo):,} of {total_chunks:,} chunks to go"
-        + (f" (shard {shard[0]}/{shard[1]})" if shard[1] > 1 else "") + f", {workers} workers")
+    total_w = sum(weights[t] * plan.chunks(t) for t in TASKS)
+    log(f"load: {len(todo):,} of {total_chunks:,} chunks to go, {workers} workers. "
+        f"Other seed.py processes on this database share the work.")
     ctx = mp.get_context("spawn")
-    done_w = rows = sent = 0
+    mine = rows = sent = 0
     start = last = time.monotonic()
-    n_done = 0
-    with ctx.Pool(workers, initializer=_init_worker, initargs=(url, schema, plan.to_json())) as pool:
+
+    def progress(mon: psycopg.Connection, first: list) -> None:
+        by_task = dict(mon.execute("SELECT task, count(*) FROM loadtest_seed_progress "
+                                   "WHERE done_at IS NOT NULL GROUP BY task").fetchall())
+        done_w = sum(weights[t] * n for t, n in by_task.items() if t in weights)
+        n_all = sum(by_task.values())
+        if not first:
+            first.append(done_w)
+        el = time.monotonic() - start
+        rate = (done_w - first[0]) / el if el > 0 else 0
+        eta = (total_w - done_w) / rate if rate > 0 else 0
+        log(f"load {done_w / total_w * 100:5.1f}%  chunks {n_all:,}/{total_chunks:,} (all processes)  "
+            f"this process: {mine:,} chunks, {rows:,} rows, {human(sent)} ({human(sent / max(el, 0.001))}/s)  "
+            f"elapsed {duration(el)}  eta {duration(eta)}")
+
+    with ctx.Pool(workers, initializer=_init_worker, initargs=(url, schema, plan.to_json())) as pool, \
+            connect(url, schema) as mon:
+        first: list = []
+        progress(mon, first)
         try:
-            for task, chunk, nrows, nbytes, gen_s, copy_s, status in pool.imap_unordered(_call, todo, chunksize=1):
-                n_done += 1
-                done_w += weights[task]
-                rows += nrows
-                sent += nbytes
-                now = time.monotonic()
-                if now - last >= 10 or n_done == len(todo):
-                    last = now
-                    el = now - start
-                    frac = done_w / total_w if total_w else 1
-                    eta = el / frac - el if frac > 0 else 0
-                    log(f"load {frac * 100:5.1f}%  chunks {n_done:,}/{len(todo):,}  rows {rows:,}  "
-                        f"sent {human(sent)} ({human(sent / max(el, 0.001))}/s)  elapsed {duration(el)}  "
-                        f"eta {duration(eta)}")
+            while todo:
+                for task, chunk, nrows, nbytes, status in pool.imap_unordered(_call, todo, chunksize=1):
+                    if status == "ok":
+                        mine += 1
+                        rows += nrows
+                        sent += nbytes
+                    if time.monotonic() - last >= 10:
+                        last = time.monotonic()
+                        progress(mon, first)
+                # What's left was being loaded by other processes during this
+                # pass: wait for them, and take over any whose process died.
+                todo = pending_chunks(url, schema, plan)
+                if todo:
+                    time.sleep(2)
+                    if time.monotonic() - last >= 10:
+                        last = time.monotonic()
+                        progress(mon, first)
         except KeyboardInterrupt:
             pool.terminate()
             raise SystemExit("\ninterrupted: finished chunks are saved; run the same command again to resume")
-    log(f"load: done in {duration(time.monotonic() - start)}")
+        progress(mon, first)
+    log(f"load: done in {duration(time.monotonic() - start)}; this process loaded {mine:,} of the "
+        f"{total_chunks:,} chunks")
 
 
 def load_complete(url: str, schema: str, plan: Plan) -> bool:
@@ -471,20 +527,34 @@ def main_phases(args) -> None:
     if args.phase in ("all", "schema"):
         print_plan(plan)
     if "load" in phases:
-        load(url, schema, plan, workers=args.workers, shard=args.shard)
+        load(url, schema, plan, workers=args.workers)
         if not load_complete(url, schema, plan):
-            if args.shard[1] > 1:
-                log("this shard is done; run --phase index once every shard has finished")
-                return
             raise SystemExit("load incomplete: some chunks failed; run again to resume")
-    if "index" in phases:
-        if not load_complete(url, schema, plan):
-            raise SystemExit("load is not complete yet; finish --phase load first (every shard)")
-        build_indexes(url, schema, workers=args.workers, maintenance_work_mem=args.maintenance_work_mem,
-                      parallel_workers=args.parallel_maintenance_workers, validate_fks=args.validate_fks)
-    if "finalize" in phases:
-        seeded = finalize(url, schema, plan, workers=args.workers)
-        report(plan, seeded)
+    if "index" not in phases and "finalize" not in phases:
+        return
+    if not load_complete(url, schema, plan):
+        raise SystemExit("the load isn't complete yet: run the load (on any number of machines) to the end first")
+    # One process builds the indexes and finalizes; the session lock is held
+    # until `lead` closes.
+    with connect(url, schema) as lead:
+        if not lead.execute("SELECT pg_try_advisory_lock(hashtext(%s))",
+                            [lock_key(schema, "post-load")]).fetchone()[0]:
+            if args.phase == "all":
+                log("load complete; another seed.py is building the indexes, so this one is done")
+                return
+            raise SystemExit("another seed.py is building the indexes or finalizing right now")
+        if args.phase == "all" and (get_meta(lead, "state") or {}).get("phase") == "done":
+            log("indexes and finalize already done (by another seed.py, or an earlier run)")
+            seeded = get_meta(lead, "seeded")
+            if seeded:
+                report(plan, seeded)
+            return
+        if "index" in phases:
+            build_indexes(url, schema, workers=args.workers, maintenance_work_mem=args.maintenance_work_mem,
+                          parallel_workers=args.parallel_maintenance_workers, validate_fks=args.validate_fks)
+        if "finalize" in phases:
+            seeded = finalize(url, schema, plan, workers=args.workers)
+            report(plan, seeded)
 
 
 def configure_stdout() -> None:

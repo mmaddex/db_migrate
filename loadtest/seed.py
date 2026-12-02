@@ -15,13 +15,10 @@ commits together with its row in loadtest_seed_progress. The plan is stored
 in the database, so a resume doesn't need --size again.
 
 For very large sizes, run it close to the database (same region) on a
-machine with many cores, or split the load across machines:
-
-    seed.py --size 500GB --phase schema                 # once
-    seed.py --phase load --shard 1/3                    # on machine 1
-    seed.py --phase load --shard 2/3                    # on machine 2
-    seed.py --phase load --shard 3/3                    # on machine 3
-    seed.py --phase index && seed.py --phase finalize   # once, after all shards
+machine with many cores. To use several machines, run the same command on
+each, whenever you like: they split the chunks between them as they go, all
+keep loading until the last chunk is in, and then one of them builds the
+indexes while the others stop.
 """
 
 from __future__ import annotations
@@ -51,15 +48,6 @@ def _shape_names() -> set[str]:
     return set(RATIOS) | {f for f in Plan.__dataclass_fields__ if f not in skip}
 
 
-def shard_arg(s: str) -> tuple[int, int]:
-    try:
-        k, n = (int(x) for x in s.split("/"))
-        assert 1 <= k <= n
-        return k, n
-    except (ValueError, AssertionError):
-        raise argparse.ArgumentTypeError("expected K/N, e.g. 2/4") from None
-
-
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", default=os.environ.get("DATABASE_URL"),
@@ -71,8 +59,6 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=os.cpu_count() or 4,
                    help="parallel processes for the load, connections for indexes (default: CPU count)")
     p.add_argument("--phase", choices=("all", "schema", "load", "index", "finalize"), default="all")
-    p.add_argument("--shard", type=shard_arg, default=(1, 1), metavar="K/N",
-                   help="load only shard K of N, to split --phase load across machines")
     p.add_argument("--shape", type=shape_arg, action="append", metavar="NAME=VALUE",
                    help="change the data's shape, e.g. orders_per_user=10, page_views_per_user=60, "
                         "users_per_merchant=100. Repeatable.")
