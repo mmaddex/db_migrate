@@ -23,6 +23,16 @@ def test_needs_an_identity_provider_outside_dev():
         create_app({**BASE, "RENDER": "true"})  # dev mode is ignored on Render
 
 
+def test_starts_with_only_an_issuer_set():
+    """As on Render: AUTH_ISSUER set, every other AUTH_* variable unset."""
+    env = {k: v for k, v in BASE.items() if k != "PGM_DEV"}
+    app = create_app({**env, "RENDER": "true", "AUTH_ISSUER": "https://issuer.example"})
+    with TestClient(app) as c:
+        assert c.get("/healthz").status_code == 200
+        r = c.get("/api/state")  # no token: refused before any call to the issuer
+        assert r.status_code == 401
+
+
 def test_needs_a_database():
     with pytest.raises(SystemExit, match="DATABASE_URL"):
         create_app({"PGM_DEV": "1"})

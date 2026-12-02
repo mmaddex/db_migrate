@@ -86,7 +86,11 @@ def _int(get, key: str, default: int) -> int:
 
 def create_app(env: dict | None = None, *, authenticator: Authenticator | None = None) -> Starlette:
     env = dict(os.environ if env is None else env)
-    get = env.get
+
+    def get(name: str) -> str:
+        # Unset reads as "", trimmed, as pg-migrate's config does: its
+        # settings_from_env (reused below) calls .split() on optional values.
+        return (env.get(name) or "").strip()
     on_render = get("RENDER") == "true"
     dev = get("PGM_DEV") == "1" and not on_render
     if authenticator is None and (settings := settings_from_env(get)) is not None:
