@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pg-loadtest</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500&family=Roboto+Mono:wght@400;500&display=swap">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="brand">pg-loadtest <span class="brand-sub">Heroku → Render cutover rehearsal</span></span>
+      <nav class="tabs" aria-label="Sections">
+        <a href="#traffic" data-tab="traffic">Traffic</a>
+        <a href="#postgres" data-tab="postgres">Postgres</a>
+        <a href="#indexes" data-tab="indexes">Indexes &amp; collation</a>
+        <a href="#timeline" data-tab="timeline">Timeline</a>
+      </nav>
+      <div class="topbar-right">
+        <span id="user-chip" class="faint small"></span>
+        <span id="conn-chip" class="chip">connecting</span>
+        <button id="theme-toggle" class="btn btn-ghost btn-sm" type="button">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="controlbar">
+    <div class="controlbar-inner">
+      <div class="ctl">
+        <span class="overline">Traffic to</span>
+        <div class="seg" id="target-seg" role="group" aria-label="Target database"></div>
+      </div>
+      <div class="ctl">
+        <span class="overline">Rate</span>
+        <input type="range" id="rps-slider" min="0" max="1000" step="1" aria-label="Requests per second">
+        <input class="input w-num" id="rps-input" type="number" min="0" step="1" aria-label="Requests per second">
+        <span class="faint small">req/s</span>
+        <div class="seg" id="rps-presets" role="group" aria-label="Rate presets"></div>
+      </div>
+      <div class="ctl">
+        <span class="overline">Writes</span>
+        <button class="btn btn-ghost btn-sm" id="writes-btn" type="button"></button>
+      </div>
+      <div class="ctl">
+        <button class="btn btn-ghost btn-sm" id="pause-btn" type="button"></button>
+      </div>
+      <div class="live" id="live" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <main class="page">
+    <section data-panel="traffic" class="hidden" id="panel-traffic"></section>
+    <section data-panel="postgres" class="hidden" id="panel-postgres"></section>
+    <section data-panel="indexes" class="hidden" id="panel-indexes"></section>
+    <section data-panel="timeline" class="hidden" id="panel-timeline"></section>
+  </main>
+</body>
+</html>

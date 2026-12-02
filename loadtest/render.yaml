@@ -1,0 +1,49 @@
+# pg-loadtest on Render: drives traffic at the Heroku database during a
+# pg-migrate rehearsal, then at Render after cutover. See loadtest/README.md.
+#
+# This is its own Blueprint, separate from the repo root's render.yaml (the
+# pg-migrate app): create it with Blueprint Path set to loadtest/render.yaml.
+#
+# Access works like pg-migrate's: Render's service authentication signs users
+# in, and the app verifies the forwarded access token on every request (it
+# reuses app/pgmigrate/auth.py). Set AUTH_ISSUER and, if needed, the other
+# AUTH_* variables listed in the root README's Access section.
+#
+# Render asks for the `sync: false` variables when it creates the Blueprint:
+#   AUTH_ISSUER           issuer of the forwarded access tokens
+#   HEROKU_DATABASE_URL   `heroku config:get DATABASE_URL -a <app>`
+#   RENDER_DATABASE_URL   the Render database's URL, with the same user the
+#                         migration's "Render database URL" has. Use the
+#                         internal URL when this service is in the database's
+#                         region. That user can only read until cutover.
+services:
+  - type: web
+    name: pg-loadtest
+    runtime: python
+    # One process drives the load; one CPU sustains about 2,000 req/s.
+    plan: 1c-2g
+    authentication:
+      enabled: true
+    buildCommand: pip install -r loadtest/requirements.txt
+    startCommand: >-
+      uvicorn --factory pgload.web:app_from_env --app-dir loadtest
+      --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: AUTH_ISSUER
+        sync: false
+      - key: HEROKU_DATABASE_URL
+        sync: false
+      - key: RENDER_DATABASE_URL
+        sync: false
+      # Upper end of the rate dial, in requests per second.
+      - key: LOADTEST_MAX_RPS
+        value: "2000"
+      # Requests in flight per database, and its connection pool size. Needs
+      # about rate x latency: 2,000 req/s at 15 ms over the internet is 30.
+      - key: LOADTEST_CONCURRENCY
+        value: "48"
+      - key: LOADTEST_STATEMENT_TIMEOUT_MS
+        value: "5000"

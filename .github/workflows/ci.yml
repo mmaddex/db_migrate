@@ -37,6 +37,33 @@ jobs:
           pip install -q -r requirements-dev.txt
           python -m pytest -q
 
+  # loadtest/: the fuzzed-data generator, the load-test web app and its
+  # index/collation validation. Seeds two databases with different collations
+  # (en_US.UTF-8 and C.UTF-8) on a PostGIS server, runs every query on both,
+  # and checks that the validator passes them and catches a corrupted index.
+  loadtest:
+    runs-on: ubuntu-24.04
+    services:
+      postgis:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_PASSWORD: pw
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: loadtest tests
+        working-directory: loadtest
+        env:
+          LOADTEST_TEST_URL: postgresql://postgres:pw@127.0.0.1:5432/postgres
+        run: |
+          pip install -q -r requirements-dev.txt
+          python -m pytest -q
+
   sandbox-scripts-e2e:
     runs-on: ubuntu-24.04
     needs: lint-and-unit

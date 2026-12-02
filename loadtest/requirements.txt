@@ -1,0 +1,8 @@
+# Load-test web app and data generator (Python 3.11+). Same pins as app/requirements.txt.
+# The web app also imports pgmigrate.auth from ../app for access control.
+starlette==1.10.0
+uvicorn==0.54.0
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+httpx==0.28.1
+PyJWT[crypto]==2.15.1

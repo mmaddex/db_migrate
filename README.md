@@ -360,6 +360,8 @@ signed-in browser, so these checks stop cross-site request forgery.
 | `builder/` | `build_image.sh`, run in the build sandbox |
 | `render.yaml` | Blueprint: web service + Postgres in the Render PG Migrate project's Production environment |
 | `test/` | Docker Compose harness and shell tests |
+| `seed.sql` | A small two-table fixture (hstore, collation-sensitive names) to try a migration on |
+| `loadtest/` | A complex schema with a fuzzed-data generator sized up to 500 GB and beyond, and a web app that drives traffic through a cutover rehearsal and checks indexes across the collation change. See [loadtest/README.md](loadtest/README.md) |
 
 ## Testing
 
@@ -369,6 +371,7 @@ test/e2e.sh                # the migration scripts against Postgres containers
 test/build_image_test.sh   # builder/build_image.sh in a plain Debian container
 cd app && pip install -r requirements-dev.txt && python -m pytest   # web app unit tests
 PGM_E2E=1 python -m pytest tests/test_e2e.py                        # the web app end to end
+cd ../loadtest && pip install -r requirements-dev.txt && python -m pytest   # loadtest/ (database tests need LOADTEST_TEST_URL)
 ```
 
 `app/tests/test_e2e.py` uses a Docker-backed stand-in for the Render API. It

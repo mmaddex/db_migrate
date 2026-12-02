@@ -1,0 +1,495 @@
+"""Create the schema, bulk-load fuzzed rows, then build keys and indexes.
+
+Used by loadtest/seed.py; see its --help. Phases:
+
+  schema    extensions, tables (sql/tables.sql), and the plan in loadtest_meta
+  load      every chunk not yet in loadtest_seed_progress, in parallel
+  index     sql/indexes.sql, stage by stage, statements in parallel
+  finalize  identity sequences, ANALYZE, materialized view, seeded id ranges
+
+Each chunk loads in one transaction that also records it in
+loadtest_seed_progress, so a chunk is either fully in or not at all. Rerun
+after an interruption and the load carries on where it stopped.
+"""
+
+from __future__ import annotations
+
+import json
+import multiprocessing as mp
+import os
+import re
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import psycopg
+from psycopg import sql
+
+from .gen import COLUMNS, IDENTITY_TABLES, NO_INDEX_TABLES, TASK_TABLES, TASKS, Plan, generate
+
+SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
+EXTENSIONS = ("hstore", "postgis")
+DROP_ORDER = ("region_store_stats", "order_overview") + tuple(reversed(COLUMNS)) + (
+    "loadtest_seed_progress", "loadtest_meta")
+COPY_BLOCK = 4000  # rows per write to the COPY stream
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return str(n)
+
+
+def parse_size(s: str) -> int:
+    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([KMGT]?)(I?B?)\s*", s.upper())
+    if not m:
+        raise ValueError(f"not a size: {s!r} (try 500GB, 20G, 750MB)")
+    return int(float(m.group(1)) * 1024 ** "BKMGT".index(m.group(2) or "B"))
+
+
+def duration(sec: float) -> str:
+    sec = int(sec)
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+# ------------------------------------------------------------ connections
+def ext_schemas(conn: psycopg.Connection) -> list[str]:
+    rows = conn.execute(
+        "SELECT DISTINCT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+        "WHERE e.extname = ANY(%s) ORDER BY 1", [list(EXTENSIONS)]).fetchall()
+    return [r[0] for r in rows]
+
+
+def set_search_path(conn: psycopg.Connection, schema: str) -> None:
+    path = [schema] + [s for s in ext_schemas(conn) if s != schema]
+    if "public" not in path:
+        path.append("public")
+    conn.execute(sql.SQL("SET search_path TO {}").format(sql.SQL(", ").join(map(sql.Identifier, path))))
+
+
+def connect(url: str, schema: str, *, autocommit: bool = True, app: str = "pgload-seed") -> psycopg.Connection:
+    conn = psycopg.connect(url, autocommit=autocommit, application_name=app)
+    set_search_path(conn, schema)
+    return conn
+
+
+def get_meta(conn: psycopg.Connection, key: str):
+    if not conn.execute("SELECT to_regclass('loadtest_meta')").fetchone()[0]:
+        return None
+    row = conn.execute("SELECT value FROM loadtest_meta WHERE key = %s", [key]).fetchone()
+    return row[0] if row else None
+
+
+def put_meta(conn: psycopg.Connection, key: str, value) -> None:
+    conn.execute("INSERT INTO loadtest_meta (key, value) VALUES (%s, %s) "
+                 "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                 [key, json.dumps(value)])
+
+
+# ----------------------------------------------------------------- schema
+def drop_all(url: str, schema: str) -> None:
+    with connect(url, schema) as conn:
+        for name in DROP_ORDER:
+            kind = {"region_store_stats": "MATERIALIZED VIEW", "order_overview": "VIEW"}.get(name, "TABLE")
+            conn.execute(sql.SQL("DROP {} IF EXISTS {} CASCADE").format(sql.SQL(kind), sql.Identifier(name)))
+        conn.execute("DROP FUNCTION IF EXISTS touch_updated_at() CASCADE")
+    log(f"dropped the load-test tables in schema {schema}")
+
+
+def create_schema(url: str, schema: str) -> None:
+    with psycopg.connect(url, autocommit=True, application_name="pgload-seed") as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+        # Extensions first, under the default search_path, so they land where
+        # the platform puts them (heroku_ext on Heroku) rather than in schema.
+        for ext in EXTENSIONS:
+            conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS {}").format(sql.Identifier(ext)))
+        set_search_path(conn, schema)
+        conn.execute((SQL_DIR / "tables.sql").read_text())
+        log(f"schema ready in {schema}; hstore/postgis in {', '.join(ext_schemas(conn))}")
+
+
+def resolve_plan(url: str, schema: str, requested: Plan | None, *, reset: bool) -> Plan:
+    """The plan already stored in the database, or the requested one stored now."""
+    with connect(url, schema) as conn:
+        stored = get_meta(conn, "plan")
+        if stored:
+            stored = Plan.from_json(stored)
+            if requested and not reset and _shape(stored) != _shape(requested):
+                raise SystemExit(
+                    "This database already holds a load-test plan with different settings:\n"
+                    f"  stored:    {describe(stored)}\n  requested: {describe(requested)}\n"
+                    "Run without --size/--seed/--shape to continue the stored plan, or add --reset to "
+                    "drop the load-test tables and start over.")
+            return stored
+        if not requested:
+            raise SystemExit("No plan stored in this database yet: pass --size.")
+        put_meta(conn, "plan", requested.to_json())
+        put_meta(conn, "state", {"phase": "load", "started_at": time.time()})
+        return requested
+
+
+def _shape(p: Plan) -> dict:
+    d = p.to_json()
+    d.pop("chunk", None)
+    d.pop("target_bytes", None)
+    return d
+
+
+def describe(p: Plan) -> str:
+    return (f"~{human(sum(p.expected_bytes().values()))}, seed {p.seed}: {p.users:,} users, {p.merchants:,} merchants, "
+            f"{p.couriers:,} couriers, {p.orders:,} orders")
+
+
+def print_plan(p: Plan) -> None:
+    rows, size = p.expected_rows(), p.expected_bytes()
+    print(f"Plan: {describe(p)}")
+    print(f"{'table':16s} {'rows':>16s} {'est. size':>12s}  note")
+    for t in COLUMNS:
+        note = "no index, no primary key" if t in NO_INDEX_TABLES else ""
+        print(f"{t:16s} {rows[t]:16,d} {human(size[t]):>12s}  {note}")
+    print(f"{'total':16s} {sum(rows.values()):16,d} {human(sum(size.values())):>12s}")
+    print("chunks: " + ", ".join(f"{t} {p.chunks(t):,} x {p.chunk[t]:,}" for t in TASKS))
+
+
+# ------------------------------------------------------------------- load
+_worker: dict = {}
+
+
+def _init_worker(url: str, schema: str, plan_json: dict) -> None:
+    _worker["url"], _worker["schema"] = url, schema
+    _worker["plan"] = Plan.from_json(plan_json)
+    _worker["conn"] = None
+
+
+def _conn() -> psycopg.Connection:
+    c = _worker.get("conn")
+    if c is None or c.closed:
+        c = connect(_worker["url"], _worker["schema"], autocommit=False)
+        c.execute("SET synchronous_commit = off")
+        c.commit()
+        _worker["conn"] = c
+    return c
+
+
+def load_chunk(task: str, chunk: int) -> tuple[str, int, int, int, float, float, str]:
+    """Generate and COPY one chunk. Returns (task, chunk, rows, bytes, gen_s, copy_s, status)."""
+    plan = _worker["plan"]
+    for attempt in range(4):
+        try:
+            t0 = time.monotonic()
+            out = generate(plan, task, chunk)
+            t1 = time.monotonic()
+            conn = _conn()
+            nrows = nbytes = 0
+            with conn.cursor() as cur:
+                # Claim the chunk. A second seed.py on the same chunk waits here,
+                # then sees the committed row and skips.
+                cur.execute("INSERT INTO loadtest_seed_progress (task, chunk, rows, bytes) VALUES (%s, %s, 0, 0) "
+                            "ON CONFLICT DO NOTHING RETURNING 1", [task, chunk])
+                if cur.fetchone() is None:
+                    conn.rollback()
+                    return task, chunk, 0, 0, t1 - t0, 0.0, "skipped"
+                for table in TASK_TABLES[task]:
+                    rows = out.get(table) or []
+                    if not rows:
+                        continue
+                    cols = sql.SQL(", ").join(map(sql.Identifier, COLUMNS[table]))
+                    with cur.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(sql.Identifier(table), cols)) as cp:
+                        for i in range(0, len(rows), COPY_BLOCK):
+                            block = "\n".join(rows[i:i + COPY_BLOCK]) + "\n"
+                            nbytes += len(block)
+                            cp.write(block)
+                    nrows += len(rows)
+                cur.execute("UPDATE loadtest_seed_progress SET rows = %s, bytes = %s, done_at = now() "
+                            "WHERE task = %s AND chunk = %s", [nrows, nbytes, task, chunk])
+            conn.commit()
+            return task, chunk, nrows, nbytes, t1 - t0, time.monotonic() - t1, "ok"
+        except (psycopg.OperationalError, psycopg.errors.SerializationFailure) as e:
+            try:
+                if _worker.get("conn") is not None:
+                    _worker["conn"].close()
+            finally:
+                _worker["conn"] = None
+            if attempt == 3:
+                raise RuntimeError(f"{task} chunk {chunk}: {e}") from e
+            time.sleep(2 ** attempt)
+    raise AssertionError("unreachable")
+
+
+def _call(args):
+    return load_chunk(*args)
+
+
+def in_shard(task: str, chunk: int, k: int, n: int) -> bool:
+    """Whether shard k of n owns a chunk. Fixed by (task, chunk) alone, so
+    shards started at different times never overlap or leave gaps."""
+    return (chunk + TASKS.index(task)) % n == k - 1
+
+
+def pending_chunks(url: str, schema: str, plan: Plan, shard: tuple[int, int]) -> list[tuple[str, int]]:
+    with connect(url, schema) as conn:
+        done = {(t, c) for t, c in conn.execute(
+            "SELECT task, chunk FROM loadtest_seed_progress WHERE done_at IS NOT NULL").fetchall()}
+    k, n = shard
+    # Interleave tasks so every table grows from the start, and big tasks
+    # don't leave a long single-table tail: each step takes the task with the
+    # largest share of its chunks still to go.
+    queues = {t: [c for c in range(plan.chunks(t)) if (t, c) not in done and in_shard(t, c, k, n)]
+              for t in TASKS}
+    idx = {t: 0 for t in TASKS}
+    order = []
+    while True:
+        live = [t for t in TASKS if idx[t] < len(queues[t])]
+        if not live:
+            break
+        best = max(live, key=lambda t: (len(queues[t]) - idx[t]) / plan.chunks(t))
+        order.append((best, queues[best][idx[best]]))
+        idx[best] += 1
+    return order
+
+
+def load(url: str, schema: str, plan: Plan, *, workers: int, shard: tuple[int, int] = (1, 1)) -> None:
+    todo = pending_chunks(url, schema, plan, shard)
+    total_chunks = sum(plan.chunks(t) for t in TASKS)
+    if not todo:
+        log("load: every chunk is already loaded")
+        return
+    weights = {t: sum(plan.expected_bytes()[x] for x in TASK_TABLES[t]) / plan.chunks(t) for t in TASKS}
+    total_w = sum(weights[t] for t, _ in todo)
+    log(f"load: {len(todo):,} of {total_chunks:,} chunks to go"
+        + (f" (shard {shard[0]}/{shard[1]})" if shard[1] > 1 else "") + f", {workers} workers")
+    ctx = mp.get_context("spawn")
+    done_w = rows = sent = 0
+    start = last = time.monotonic()
+    n_done = 0
+    with ctx.Pool(workers, initializer=_init_worker, initargs=(url, schema, plan.to_json())) as pool:
+        try:
+            for task, chunk, nrows, nbytes, gen_s, copy_s, status in pool.imap_unordered(_call, todo, chunksize=1):
+                n_done += 1
+                done_w += weights[task]
+                rows += nrows
+                sent += nbytes
+                now = time.monotonic()
+                if now - last >= 10 or n_done == len(todo):
+                    last = now
+                    el = now - start
+                    frac = done_w / total_w if total_w else 1
+                    eta = el / frac - el if frac > 0 else 0
+                    log(f"load {frac * 100:5.1f}%  chunks {n_done:,}/{len(todo):,}  rows {rows:,}  "
+                        f"sent {human(sent)} ({human(sent / max(el, 0.001))}/s)  elapsed {duration(el)}  "
+                        f"eta {duration(eta)}")
+        except KeyboardInterrupt:
+            pool.terminate()
+            raise SystemExit("\ninterrupted: finished chunks are saved; run the same command again to resume")
+    log(f"load: done in {duration(time.monotonic() - start)}")
+
+
+def load_complete(url: str, schema: str, plan: Plan) -> bool:
+    with connect(url, schema) as conn:
+        n = conn.execute("SELECT count(*) FROM loadtest_seed_progress WHERE done_at IS NOT NULL").fetchone()[0]
+    return n >= sum(plan.chunks(t) for t in TASKS)
+
+
+# ------------------------------------------------------------------ index
+STAGE = re.compile(r"^--\s*stage:\s*(.+?)\s*$")
+ADD_CONSTRAINT = re.compile(r"^ALTER TABLE\s+(\w+)\s+ADD CONSTRAINT\s+(\w+)", re.I)
+VALIDATE = re.compile(r"^ALTER TABLE\s+(\w+)\s+VALIDATE CONSTRAINT\s+(\w+)", re.I)
+CREATE_IF_NOT_EXISTS = re.compile(r"^CREATE\s+(?:UNIQUE\s+)?(?:INDEX|MATERIALIZED VIEW)\s+IF NOT EXISTS\s+(\w+)", re.I)
+
+
+def index_stages(text: str | None = None) -> list[tuple[str, bool, list[str]]]:
+    """[(stage name, serial, [statement, ...])] from sql/indexes.sql."""
+    text = text if text is not None else (SQL_DIR / "indexes.sql").read_text()
+    stages: list[tuple[str, bool, list[str]]] = []
+    buf: list[str] = []
+    for line in text.splitlines():
+        m = STAGE.match(line)
+        if m:
+            name = m.group(1)
+            serial = name.endswith("(serial)")
+            stages.append((name.replace("(serial)", "").strip(), serial, []))
+            continue
+        if line.lstrip().startswith("--") or not line.strip():
+            continue
+        buf.append(line.strip())
+        if line.rstrip().endswith(";"):
+            if not stages:
+                raise ValueError("statement before the first '-- stage:' line in indexes.sql")
+            stages[-1][2].append(" ".join(buf))
+            buf = []
+    if buf:
+        raise ValueError(f"unterminated statement in indexes.sql: {' '.join(buf)[:80]}")
+    return stages
+
+
+def _short(stmt: str) -> str:
+    m = re.search(r"(?:INDEX(?: IF NOT EXISTS)?|CONSTRAINT|VIEW(?: IF NOT EXISTS)?)\s+(\w+)", stmt, re.I)
+    return m.group(1) if m else stmt[:60]
+
+
+def _needed(conn: psycopg.Connection, stmt: str) -> bool:
+    m = CREATE_IF_NOT_EXISTS.match(stmt)
+    if m:  # the statement would no-op; skip it so the report says so
+        return not conn.execute("SELECT to_regclass(%s)", [m.group(1)]).fetchone()[0]
+    m = ADD_CONSTRAINT.match(stmt)
+    if m:
+        return not conn.execute(
+            "SELECT 1 FROM pg_constraint WHERE conname = %s AND conrelid = to_regclass(%s)",
+            [m.group(2), m.group(1)]).fetchone()
+    m = VALIDATE.match(stmt)
+    if m:
+        row = conn.execute("SELECT convalidated FROM pg_constraint WHERE conname = %s AND conrelid = to_regclass(%s)",
+                           [m.group(2), m.group(1)]).fetchone()
+        return bool(row) and not row[0]
+    return True
+
+
+def build_indexes(url: str, schema: str, *, workers: int, maintenance_work_mem: str, parallel_workers: int,
+                  validate_fks: bool) -> None:
+    local = threading.local()
+
+    def conn() -> psycopg.Connection:
+        c = getattr(local, "conn", None)
+        if c is None or c.closed:
+            c = connect(url, schema)
+            c.execute("SELECT set_config('maintenance_work_mem', %s, false)", [maintenance_work_mem])
+            c.execute("SELECT set_config('max_parallel_maintenance_workers', %s, false)", [str(parallel_workers)])
+            c.execute("SET statement_timeout = 0")
+            local.conn = c
+        return c
+
+    def run(stmt: str) -> tuple[str, float, str]:
+        c = conn()
+        if not _needed(c, stmt):
+            return _short(stmt), 0.0, "exists"
+        t0 = time.monotonic()
+        c.execute(stmt)
+        return _short(stmt), time.monotonic() - t0, "ok"
+
+    t_all = time.monotonic()
+    for name, serial, stmts in index_stages():
+        if name.startswith("validate") and not validate_fks:
+            log(f"index: skipping stage '{name}' (--no-validate-fks); the foreign keys stay NOT VALID")
+            continue
+        t0 = time.monotonic()
+        log(f"index: stage '{name}', {len(stmts)} statements" + (" (serial)" if serial else ""))
+        if serial:
+            results = [run(s) for s in stmts]
+        else:
+            results = []
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                # Longest first: the big tables' statements start right away.
+                futs = [ex.submit(run, s) for s in stmts]
+                for f in as_completed(futs):
+                    r = f.result()
+                    results.append(r)
+                    if r[2] == "ok" and r[1] >= 5:
+                        log(f"  {r[0]} {duration(r[1])}")
+        made = sum(1 for r in results if r[2] == "ok")
+        log(f"index: stage '{name}' done in {duration(time.monotonic() - t0)} ({made} built, "
+            f"{len(results) - made} already there)")
+    log(f"index: done in {duration(time.monotonic() - t_all)}")
+
+
+# --------------------------------------------------------------- finalize
+def finalize(url: str, schema: str, plan: Plan, *, workers: int) -> dict:
+    with connect(url, schema) as conn:
+        for t in IDENTITY_TABLES:
+            conn.execute(sql.SQL("SELECT setval(pg_get_serial_sequence({t}, 'id'), "
+                                 "GREATEST((SELECT max(id) FROM {i}), 1))").format(
+                t=sql.Literal(t), i=sql.Identifier(t)))
+        log("finalize: identity sequences set past the seeded ids")
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        def analyze(t):
+            with connect(url, schema) as c:
+                c.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(t)))
+        list(ex.map(analyze, COLUMNS))
+    log(f"finalize: ANALYZE in {duration(time.monotonic() - t0)}")
+    with connect(url, schema) as conn:
+        conn.execute("REFRESH MATERIALIZED VIEW region_store_stats")
+        seeded = {"max_id": {}, "rows": {}, "finished_at": time.time()}
+        for t in IDENTITY_TABLES:
+            seeded["max_id"][t] = conn.execute(sql.SQL("SELECT coalesce(max(id), 0) FROM {}").format(
+                sql.Identifier(t))).fetchone()[0]
+        for t in ("inventory", "order_items", "cart_items"):
+            seeded["max_id"][t] = None
+        seeded["max_id"]["order_items_order"] = seeded["max_id"]["orders"]
+        sizes = {}
+        for t in COLUMNS:
+            row = conn.execute("SELECT pg_total_relation_size(c.oid), c.reltuples::bigint FROM pg_class c "
+                               "WHERE c.oid = to_regclass(%s)", [t]).fetchone()
+            sizes[t] = {"bytes": row[0], "rows_est": row[1]}
+        seeded["sizes"] = sizes
+        seeded["database_bytes"] = conn.execute("SELECT pg_database_size(current_database())").fetchone()[0]
+        put_meta(conn, "seeded", seeded)
+        put_meta(conn, "state", {"phase": "done", "finished_at": time.time()})
+    return seeded
+
+
+def report(plan: Plan, seeded: dict) -> None:
+    exp = plan.expected_bytes()
+    print(f"{'table':16s} {'rows (est.)':>16s} {'size':>12s} {'expected':>12s} {'bytes/row':>10s}")
+    tot = 0
+    for t, s in seeded["sizes"].items():
+        tot += s["bytes"]
+        per = s["bytes"] / s["rows_est"] if s["rows_est"] > 0 else 0
+        print(f"{t:16s} {s['rows_est']:16,d} {human(s['bytes']):>12s} {human(exp[t]):>12s} {per:10.0f}")
+    print(f"{'total':16s} {'':16s} {human(tot):>12s} {human(sum(exp.values())):>12s}")
+    print(f"database size: {human(seeded['database_bytes'])} (target {human(plan.target_bytes)})")
+
+
+def main_phases(args) -> None:
+    url, schema = args.url, args.schema
+    requested = None
+    if args.size:
+        shape = dict(args.shape or {})
+        requested = Plan.for_size(parse_size(args.size), seed=args.seed, rows_per_chunk=args.rows_per_chunk, **shape)
+    if args.dry_run:
+        if not requested:
+            raise SystemExit("--dry-run needs --size")
+        print_plan(requested)
+        return
+    if args.reset:
+        if not args.yes:
+            raise SystemExit("--reset drops every load-test table in the schema; add --yes to confirm")
+        drop_all(url, schema)
+    phases = ["schema", "load", "index", "finalize"] if args.phase == "all" else [args.phase]
+    if "schema" in phases or args.phase == "all":
+        create_schema(url, schema)
+    plan = resolve_plan(url, schema, requested, reset=args.reset)
+    if args.phase in ("all", "schema"):
+        print_plan(plan)
+    if "load" in phases:
+        load(url, schema, plan, workers=args.workers, shard=args.shard)
+        if not load_complete(url, schema, plan):
+            if args.shard[1] > 1:
+                log("this shard is done; run --phase index once every shard has finished")
+                return
+            raise SystemExit("load incomplete: some chunks failed; run again to resume")
+    if "index" in phases:
+        if not load_complete(url, schema, plan):
+            raise SystemExit("load is not complete yet; finish --phase load first (every shard)")
+        build_indexes(url, schema, workers=args.workers, maintenance_work_mem=args.maintenance_work_mem,
+                      parallel_workers=args.parallel_maintenance_workers, validate_fks=args.validate_fks)
+    if "finalize" in phases:
+        seeded = finalize(url, schema, plan, workers=args.workers)
+        report(plan, seeded)
+
+
+def configure_stdout() -> None:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
