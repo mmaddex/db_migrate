@@ -385,16 +385,29 @@ pass "Bucardo restarted and logged"
 # while Render is down, and Bucardo never validates it again once Render is
 # back. The MCP stays up without the sync, and changes wait on Heroku.
 lib() { mig bash -c ". /opt/migrate/env.sh && $1"; }
-render_outage() { # render_outage: stop the target until Bucardo runs without the sync, then start it
+# Bucardo finished starting without the sync: on top of bucardo_sync_missing
+# (no controller), the MCP's title, which lists the syncs it activated, doesn't
+# name it. No controller alone is also true for a moment while a new MCP starts
+# the controller of a sync it did activate, and for up to ~2s while an MCP
+# that lost Render cleans up (cleanup_mcp) before it respawns 15s later
+# (mcp_dbproblem_sleep); with Render back by then, that one runs the sync.
+bucardo_without_sync() {
+  lib 'bucardo_sync_missing || exit 1
+       title="$(tr "\0" "\n" <"/proc/$(bucardo_mcp_pid)/cmdline" 2>/dev/null | head -n1)"
+       case "$title" in *"Active syncs: "*) ;; *) exit 1 ;; esac
+       case ",${title#*Active syncs: }," in *",$SYNC_NAME,"*) exit 1 ;; esac'
+}
+render_outage() { # render_outage: stop the target until Bucardo has started without the sync, then start it
   "${COMPOSE[@]}" stop target >/dev/null 2>&1
   for i in $(seq 1 90); do
-    lib bucardo_sync_missing && break
+    bucardo_without_sync && break
     sleep 1
     [ "$i" -lt 90 ] || { "${COMPOSE[@]}" start target >/dev/null 2>&1; fail "Bucardo did not lose the sync while Render was down"; }
   done
+  OUTAGE_MCP="$(lib bucardo_mcp_pid)"
   "${COMPOSE[@]}" start target >/dev/null 2>&1
   for i in $(seq 1 30); do "${COMPOSE[@]}" exec -T target pg_isready -q -h 127.0.0.1 && break; sleep 1; done
-  pass "Render was down while Bucardo started, and Bucardo runs without the sync"
+  pass "Render was down while Bucardo started, and Bucardo (MCP $OUTAGE_MCP) runs without the sync"
 }
 wait_replicated() { # wait_replicated EXTERNAL_REF TIMEOUT_S
   for i in $(seq 1 "$2"); do
@@ -412,6 +425,9 @@ jq -e '.healthy == false and .processes.bucardo == true and .processes.sync == f
        and any(.errors[]; startswith("Bucardo is running without sync migrate_test"))' >/dev/null <<<"$st" \
   || { jq -c '{healthy, processes, errors}' <<<"$st"; fail "status.sh does not report Bucardo running without the sync"; }
 pass "status.sh: unhealthy, Bucardo running without the sync"
+# With Render back, the same MCP still hasn't activated the sync.
+bucardo_without_sync && [ "$(lib bucardo_mcp_pid)" = "$OUTAGE_MCP" ] \
+  || fail "Bucardo changed after Render came back (MCP $OUTAGE_MCP, now $(lib bucardo_mcp_pid || echo none)); the outage didn't reproduce"
 src -c "INSERT INTO public.customers (email, external_ref, name) VALUES ('outage-a@example.com', 'cus_outage_a', 'Outage A')"
 ! wait_replicated cus_outage_a 15 || fail "a change replicated while Bucardo had no sync; the outage didn't reproduce"
 pass "changes wait on Heroku"
