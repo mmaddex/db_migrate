@@ -20,7 +20,7 @@
 # -> copy -> reset_target -> start_sync again -> copy -> build_indexes
 # (detached job) -> watchdog restart test -> Render outage while Bucardo
 # starts, healed by start_sync, then by the watchdog -> writes during replication ->
-# cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
+# status with a locked table -> cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
 # remove_superuser (drops migration_super_user with E2E_SUPERUSER=yes).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -451,6 +451,22 @@ jq -e '.exact_counts and all(.tables[]; .exact)' >/dev/null <<<"$st" || fail "st
 mig env STATUS_EXACT_COUNT_MB=0 /opt/migrate/status.sh --json | jq -e '(.exact_counts | not) and all(.tables[]; .exact == false)' >/dev/null \
   || fail "with no budget for exact counts, status does not mark the counts as estimates"
 pass "exact within STATUS_EXACT_COUNT_MB, estimates marked beyond it"
+
+step "status doesn't wait for a table an ACCESS EXCLUSIVE lock holds"
+admin_dst -c "BEGIN" -c "LOCK public.customers IN ACCESS EXCLUSIVE MODE" -c "SELECT pg_sleep(30)" -c "COMMIT" >/dev/null &
+lock_pid=$!
+lock_q="SELECT count(*) FROM pg_locks WHERE relation = 'public.customers'::regclass AND mode = 'AccessExclusiveLock' AND granted"
+for i in $(seq 1 20); do [ "$(admin_dst -c "$lock_q")" = 1 ] && break; sleep 0.5; [ "$i" -lt 20 ] || fail "could not lock public.customers"; done
+t0=$(date +%s)
+st="$(mig /opt/migrate/status.sh --json)"
+took=$(( $(date +%s) - t0 ))
+[ "$(admin_dst -c "$lock_q")" = 1 ] || fail "the lock ended before status.sh did"
+[ "$took" -lt 15 ] || fail "status.sh took ${took}s while public.customers was locked"
+jq -e '.phase == "replicating" and any(.tables[]; .table == "public.customers" and .exact == false)
+       and all(.tables[]; .table == "public.customers" or .exact)' >/dev/null <<<"$st" \
+  || { jq -c '{phase, phase_detail, t: [.tables[] | [.table, .exact]]}' <<<"$st"; fail "status with public.customers locked"; }
+wait "$lock_pid"
+pass "status took ${took}s, kept the phase and estimated only the locked table"
 
 # ---------------------------------------------------------------- cutover
 step "cutover.sh"

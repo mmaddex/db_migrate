@@ -605,10 +605,30 @@ target_copies_running() {
       AND state <> 'idle' AND query ILIKE 'COPY %'" 2>/dev/null || echo 0
 }
 
+# Whether each table in $SCHEMAS has any rows, one line per table: its
+# quoted name, a tab, then t (rows), f (empty) or locked. One query per
+# database. Reading a table waits for an ACCESS EXCLUSIVE lock (TRUNCATE,
+# ALTER TABLE, LOCK), so a table with one held or requested is reported as
+# locked instead; a lock taken in between hits the lock timeout and fails the
+# whole query. $1 is psql_src or psql_dst.
+tables_with_rows() {
+  "$1" -c "SET lock_timeout = '1s'" -c "SET statement_timeout = '60s'" -c "
+    SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname),
+           CASE WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.relation = c.oid AND l.mode = 'AccessExclusiveLock')
+                THEN 'locked'
+                WHEN (xpath('/row/e/text()', query_to_xml(format('SELECT EXISTS (SELECT 1 FROM %s) AS e', c.oid::regclass),
+                                                          false, true, '')))[1]::text = 'true'
+                THEN 't' ELSE 'f' END
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+    ORDER BY 1" </dev/null
+}
+
 # The initial copy is done when: the sync exists and Bucardo has turned
 # onetimecopy off in the control database, no COPY is running on the target,
 # and every source table that has rows has at least one row on the target.
-# Prints a one-line reason on failure.
+# Returns 0 when it's done, 1 when it isn't, and 2 when it can't tell because
+# a table is locked or a check timed out. Prints a one-line reason unless 0.
 copy_done() {
   has_state sync.started || { echo "sync not started"; return 1; }
   local row otc
@@ -617,17 +637,25 @@ copy_done() {
   otc="${row%%	*}"
   [ "$otc" = 0 ] || { echo "Bucardo onetimecopy still $otc"; return 1; }
   [ "$(target_copies_running)" = 0 ] || { echo "COPY still running on target"; return 1; }
-  local t missing=""
-  while IFS= read -r t; do
-    [ -n "$t" ] || continue
-    if [ "$(psql_src -c "SELECT EXISTS (SELECT 1 FROM $t)" </dev/null)" = t ] &&
-       [ "$(psql_dst -c "SELECT EXISTS (SELECT 1 FROM $t)" </dev/null)" != t ]; then
-      missing="$missing $t"
-    fi
-  done <<EOF
-$(list_tables psql_src)
-EOF
+  local src dst verdict missing locked
+  if ! src="$(tables_with_rows psql_src 2>&1)"; then
+    echo "could not check Heroku's tables: $(printf '%s\n' "$src" | grep -m1 'ERROR' | redact)"; return 2
+  fi
+  if ! dst="$(tables_with_rows psql_dst 2>&1)"; then
+    echo "could not check Render's tables: $(printf '%s\n' "$dst" | grep -m1 'ERROR' | redact)"; return 2
+  fi
+  # A table with rows on Heroku must have rows on Render. A locked table on
+  # Heroku, or one with rows there and locked on Render, can't be checked.
+  verdict="$(awk -F'\t' '
+    NF != 2 || $2 !~ /^(t|f|locked)$/ { next }
+    FNR == NR { dst[$1] = $2; next }
+    $2 == "locked" || ($2 == "t" && dst[$1] == "locked") { locked = locked " " $1; next }
+    $2 == "t" && dst[$1] != "t" { missing = missing " " $1 }
+    END { printf "%s\t%s\n", missing, locked }' <(printf '%s\n' "$dst") <(printf '%s\n' "$src"))"
+  # (printf prints at least one line, so FNR == NR only holds for the first input.)
+  missing="${verdict%%	*}" locked="${verdict#*	}"
   [ -z "$missing" ] || { echo "target still empty for:$missing"; return 1; }
+  [ -z "$locked" ] || { echo "can't check tables an ACCESS EXCLUSIVE lock holds:$locked"; return 2; }
   return 0
 }
 

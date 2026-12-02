@@ -178,14 +178,22 @@ elif ! has_state sync.started; then
   if has_state schema.done; then phase="schema-loaded"; detail="run start_sync.sh"; else detail="run preflight.sh, then schema.sh"; fi
 elif [ $src_up = 0 ] || [ $dst_up = 0 ]; then
   phase="unknown"; detail="a database is unreachable"
-elif ! reason="$(copy_done)"; then
-  phase="copying"; detail="$reason"
-elif has_state indexes.done; then
-  phase="replicating"; detail="indexes built at $(state_time indexes.done); ready for cutover"
-elif running_job build_indexes || has_state indexes.running || [ "$index_progress" != '[]' ]; then
-  phase="indexing"; detail="build_indexes.sh in progress"
 else
-  phase="copied"; detail="initial copy finished; run build_indexes.sh"
+  copy_rc=0; reason="$(copy_done)" || copy_rc=$?
+  indexing=false
+  if running_job build_indexes || has_state indexes.running || [ "$index_progress" != '[]' ]; then indexing=true; fi
+  # copy_done can't tell (2) while a table is locked. build_indexes.sh only
+  # starts once the copy is confirmed, so that doesn't take a later phase
+  # back to copying.
+  if [ $copy_rc = 1 ] || { [ $copy_rc = 2 ] && ! has_state indexes.done && [ $indexing = false ]; }; then
+    phase="copying"; detail="$reason"
+  elif has_state indexes.done; then
+    phase="replicating"; detail="indexes built at $(state_time indexes.done); ready for cutover"
+  elif [ $indexing = true ]; then
+    phase="indexing"; detail="build_indexes.sh in progress"
+  else
+    phase="copied"; detail="initial copy finished; run build_indexes.sh"
+  fi
 fi
 
 healthy=true
