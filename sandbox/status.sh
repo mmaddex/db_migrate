@@ -123,7 +123,7 @@ estimate_sql="
                  ELSE coalesce(s.n_live_tup, 0) END)::bigint AS estimate
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
-    WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))"
+    WHERE $(migrated_tables_where)"
 count_sql() { # count_sql BUDGET_BYTES
   printf '%s' "
   WITH e AS ($estimate_sql

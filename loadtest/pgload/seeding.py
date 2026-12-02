@@ -3,8 +3,9 @@
 Used by loadtest/seed.py; see its --help. Phases:
 
   schema    clear the schema (everything but extensions) and pg-migrate's
-            bucardo schema, then extensions, tables (sql/tables.sql), and
-            the plan in loadtest_meta
+            bucardo schema, then extensions, custom SRIDs in PostGIS's
+            spatial_ref_sys, tables (sql/tables.sql), and the plan in
+            loadtest_meta
   load      every chunk not yet in loadtest_seed_progress, in parallel
   index     sql/indexes.sql, stage by stage, statements in parallel
   finalize  identity sequences, ANALYZE, materialized view, seeded id ranges
@@ -198,6 +199,43 @@ def clear_database(conn: psycopg.Connection, schema: str) -> None:
     log(f"clear: schema {schema} is empty")
 
 
+def _local_grid(srid: int, city: str, lat: float, lon: float) -> tuple:
+    """A spatial_ref_sys row for a metric grid centred on a city."""
+    return (srid, "pgload", srid,
+            f'PROJCS["pgload {city} local grid",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,'
+            f'298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+            f'PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",{lat}],'
+            f'PARAMETER["central_meridian",{lon}],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],'
+            f'PARAMETER["false_northing",0],UNIT["metre",1]]',
+            f"+proj=tmerc +lat_0={lat} +lon_0={lon} +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs")
+
+
+# Coordinate systems PostGIS doesn't ship, as an app might add for its own
+# maps: (srid, auth_name, auth_srid, srtext, proj4text).
+CUSTOM_SRIDS = [_local_grid(910001, "São Paulo", -23.55, -46.633), _local_grid(910002, "Zürich", 47.376, 8.541)]
+
+
+def add_custom_srids(conn: psycopg.Connection) -> None:
+    """Add CUSTOM_SRIDS to PostGIS's spatial_ref_sys. pg-migrate doesn't copy
+    that table, which PostGIS owns, so its preflight warns that Render lacks
+    them and shows the SQL that adds them there. They stay across seeds, like
+    everything extensions own. A role that can't write the table (the
+    platform's superuser may own it) seeds without them."""
+    table = conn.execute("SELECT format('%I.spatial_ref_sys', n.nspname) FROM pg_extension e "
+                         "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'postgis'").fetchone()[0]
+    srids = ", ".join(str(s[0]) for s in CUSTOM_SRIDS)
+    try:
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany(sql.SQL("INSERT INTO {} (srid, auth_name, auth_srid, srtext, proj4text) "
+                                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (srid) DO NOTHING").format(sql.SQL(table)),
+                            CUSTOM_SRIDS)
+    except psycopg.errors.InsufficientPrivilege as e:
+        log(f"custom SRIDs {srids}: not added ({e.diag.message_primary}), so pg-migrate's preflight won't warn "
+            f"about custom SRIDs")
+        return
+    log(f"custom SRIDs {srids} are in {table}")
+
+
 def create_schema(conn: psycopg.Connection, schema: str) -> None:
     conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
     # Extensions first, under the default search_path, so they land where the
@@ -205,6 +243,7 @@ def create_schema(conn: psycopg.Connection, schema: str) -> None:
     conn.execute("RESET search_path")
     for ext in EXTENSIONS:
         conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS {}").format(sql.Identifier(ext)))
+    add_custom_srids(conn)
     set_search_path(conn, schema)
     conn.execute((SQL_DIR / "tables.sql").read_text())
     log(f"schema ready in {schema}; hstore/postgis in {', '.join(ext_schemas(conn))}")

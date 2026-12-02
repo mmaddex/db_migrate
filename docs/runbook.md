@@ -29,7 +29,9 @@ page; its output streams into **Activity** and stays there.
    IP in the Render database's **Inbound IP rules**.
 4. **Run preflight.** Fix every blocker and rerun until it passes. Read the
    warnings: a collation difference means someone must accept the change in
-   sort order.
+   sort order. A warning about custom SRIDs (rows added to PostGIS's
+   `spatial_ref_sys`, which isn't migrated) comes with SQL: run it on Render,
+   or have Render support run it if Render answers `permission denied`.
 5. **Replication keys**, only if preflight reports tables without a primary
    key. See below.
 

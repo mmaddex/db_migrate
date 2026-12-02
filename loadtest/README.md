@@ -5,7 +5,8 @@ is the complex version, for rehearsing a full pg-migrate cutover under load:
 
 - **A schema** (`sql/`): 17 tables in a delivery-marketplace shape, foreign
   keys, 67 indexes of every common kind, `hstore` and `postgis` columns, text
-  built to make collations disagree, and three tables with no index at all.
+  built to make collations disagree, three tables with no index at all, and
+  two custom SRIDs that pg-migrate doesn't copy.
 - **A generator** (`seed.py`): fills the schema with fuzzed rows in Python, to
   any size from a few MB to 500 GB and beyond. Deterministic, parallel,
   resumable, and able to run on several machines at once.
@@ -41,6 +42,13 @@ Plus a view over a five-way join (`order_overview`) and a small materialized
 view (`region_store_stats`) that pg-migrate's cutover refreshes. Nothing in
 the views calls an extension function, so they load on Render whether
 `hstore` and `postgis` live in `heroku_ext` (Heroku) or `public` (Render).
+
+The seed also adds two coordinate systems that PostGIS doesn't ship to
+PostGIS's `spatial_ref_sys`: local metric grids centred on São Paulo (SRID
+910001) and Zürich (910002). `spatial_ref_sys` belongs to PostGIS, so
+pg-migrate doesn't copy it, and its preflight warns that Render lacks the two
+SRIDs. If the database user can't write `spatial_ref_sys` (the platform's
+superuser may own it), the seed says so and continues without them.
 
 ## Seeding
 
@@ -82,8 +90,8 @@ total               2,734,807,314     500.0 GB
 What it does, in four phases (`--phase` runs one):
 
 1. **schema**: clears the database (above), creates `hstore` and `postgis`
-   where the platform puts them, then the tables, and stores the plan in
-   `loadtest_meta`. `--resume` skips this phase.
+   where the platform puts them, adds the custom SRIDs, then the tables, and
+   stores the plan in `loadtest_meta`. `--resume` skips this phase.
 2. **load**: `--workers` processes (default: one per CPU) generate rows and
    stream them with `COPY`. Work is split into chunks of about 100,000 rows;
    each chunk commits in one transaction together with its row in
@@ -373,6 +381,10 @@ which plays your production app's traffic.
    timeline with the **Add to timeline** box in the Cutover card.
    - Preflight blocks `page_views`, `courier_pings` and `audit_events`; the
      Replication keys step gives them a key while traffic keeps writing to them.
+   - Preflight warns that Render lacks the custom SRIDs 910001 and 910002, and
+     shows SQL that adds them. Run it on Render (if Render answers
+     `permission denied`, ask Render support to run it), then run preflight
+     again: the warning is gone.
    - Load schema, Start sync, Build indexes. On the Postgres tab, Bucardo's
      queue and the newest-ids table show replication keeping up.
    - Run the index checks (**Run checks** on the Indexes & collation tab) any

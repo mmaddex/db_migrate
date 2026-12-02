@@ -265,13 +265,27 @@ schemas_sql() {
   printf 'ARRAY[%s]::text[]' "$out"
 }
 
-# Ordinary and partitioned tables in the configured schemas, as quoted
-# schema.table names, one per line. $1 is psql_src or psql_dst.
+# The tables pg-migrate migrates, as a condition on pg_class c joined to
+# pg_namespace n: ordinary and partitioned tables in the configured schemas
+# that no extension owns. An extension's own tables, such as PostGIS's
+# spatial_ref_sys when PostGIS lives in public, aren't the app's: Load
+# schema's CREATE EXTENSION creates and fills them on Render. The platform's
+# superuser owns them on Heroku, so the Heroku role can't put Bucardo's
+# triggers on them, and on Render they aren't ours to truncate. Rows someone
+# added to one stay behind; preflight warns about PostGIS's (custom SRIDs).
+migrated_tables_where() {
+  printf '%s' "c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend x
+                    WHERE x.classid = 'pg_catalog.pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e')"
+}
+
+# The migrated tables (migrated_tables_where), as quoted schema.table names,
+# one per line. $1 is psql_src or psql_dst.
 list_tables() {
   "$1" -c "
     SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+    WHERE $(migrated_tables_where)
     ORDER BY 1"
 }
 
@@ -311,7 +325,7 @@ bucardo_key_indexes_sql() {
     WHERE i.indrelid = c.oid AND i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL
     ORDER BY i.indnatts, i.indexrelid DESC LIMIT 1) k
   JOIN pg_class ic ON ic.oid = k.indexrelid
-  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+  WHERE $(migrated_tables_where)
     AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid AND p.contype = 'p')"
 }
 
@@ -620,7 +634,7 @@ tables_with_rows() {
                                                           false, true, '')))[1]::text = 'true'
                 THEN 't' ELSE 'f' END
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+    WHERE $(migrated_tables_where)
     ORDER BY 1" </dev/null
 }
 

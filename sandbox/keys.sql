@@ -2,10 +2,11 @@
 --
 --   psql -v schemas="ARRAY['public']::text[]" -v marker='pg-migrate replication key' -f keys.sql
 --
--- "tables": every table in the schemas without a primary key, with the
--- unique index Bucardo would use as its key instead. Bucardo picks it in
--- bucardo.validate_goat (bucardo.schema): a unique index with no predicate
--- and no expressions, the one with the fewest columns, the newest on a tie.
+-- "tables": every table in the schemas without a primary key, except the
+-- ones an extension owns, with the unique index Bucardo would use as its key
+-- instead. Bucardo picks it in bucardo.validate_goat (bucardo.schema): a
+-- unique index with no predicate and no expressions, the one with the fewest
+-- columns, the newest on a tie.
 -- Bucardo doesn't check that the index is valid or its columns NOT NULL,
 -- so these facts include both, and keys.sh decides.
 --
@@ -135,6 +136,9 @@ SELECT json_build_object(
       ) nm
       WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY (:schemas)
         AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid AND p.contype = 'p')
+        -- Not an extension's table: those aren't migrated (migrated_tables_where in lib.sh).
+        AND NOT EXISTS (SELECT 1 FROM pg_depend x
+                        WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e')
     ) x
   ),
   'added', (
