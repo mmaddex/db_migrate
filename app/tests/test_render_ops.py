@@ -195,6 +195,21 @@ def test_config_reads_and_validates_the_sandbox_idle_timeout(monkeypatch):
             Config.from_env()
 
 
+def test_config_reads_and_validates_the_keys_disk_warning_threshold(monkeypatch):
+    from pgmigrate.config import Config
+    monkeypatch.delenv("KEYS_DISK_WARN_PERCENT", raising=False)
+    assert Config.from_env().keys_disk_warn_percent == "" and Config().keys_disk_warn_percent == ""
+    for value, want in (("5", "5"), (" 2.5 ", "2.5"), ("0", "0"), ("", "")):
+        monkeypatch.setenv("KEYS_DISK_WARN_PERCENT", value)
+        assert Config.from_env().keys_disk_warn_percent == want
+    for bad in ("5%", "-1", ".5", "five", "1e3"):
+        monkeypatch.setenv("KEYS_DISK_WARN_PERCENT", bad)
+        with pytest.raises(ValueError, match="KEYS_DISK_WARN_PERCENT"):
+            Config.from_env()
+    with pytest.raises(ValueError, match="KEYS_DISK_WARN_PERCENT"):
+        Config(keys_disk_warn_percent="5%")
+
+
 async def test_find_sandbox_includes_suspended_ones_and_wake_runs_a_command():
     ops = SdkOps.__new__(SdkOps)
     seen = {}

@@ -87,14 +87,22 @@ the values from Heroku.
 
 Before you run it:
 
-- **Disk.** Check the Heroku plan's disk headroom. Preflight and the step
-  show how much free disk each table needs, at most: about a fifth of the
-  table (at least 80 MB, at most the table itself), as much again as its
-  indexes, and about 30 bytes a row for the new index. In a test, a 361 MB
-  table with a 20 MB index and 3 million rows grew by 183 MB, against an
-  estimate of 220 MB. A long-running transaction on Heroku stops `VACUUM`
-  from freeing old row versions, and then the table can grow by up to its
-  own size, so avoid running the backfill alongside one.
+- **Disk.** Preflight and the step show how much free disk each table
+  needs, at most: about a fifth of the table (at least 80 MB, at most the
+  table itself), as much again as its indexes, and about 30 bytes a row for
+  the new index. In a test, a 361 MB table with a 20 MB index and 3 million
+  rows grew by 183 MB, against an estimate of 220 MB. A long-running
+  transaction on Heroku stops `VACUUM` from freeing old row versions, and
+  then the table can grow by up to its own size, so avoid running the
+  backfill alongside one.
+
+  pg-migrate can't see Heroku's free disk: Postgres doesn't report it, and
+  the plan's storage limit is only in Heroku's API. It knows the database's
+  size, though. When the total is at least 5% of that size, preflight warns
+  and shows both numbers: check them against the storage limit in
+  `heroku pg:info`. Below 5% it's an INFO line. `KEYS_DISK_WARN_PERCENT`
+  on the web service changes the 5% for sandboxes created afterwards (`0`
+  always warns).
 - **Large tables.** The backfill writes every row once. That's a lot of WAL,
   about four times the table's size in the same test, and Heroku followers
   lag while it runs. The pauses halve the rate, so the backfill takes about

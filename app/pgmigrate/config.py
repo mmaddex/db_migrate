@@ -80,6 +80,14 @@ def parse_idle_timeout(value: str, setting: str = "SANDBOX_IDLE_TIMEOUT_SECONDS"
     return n
 
 
+def parse_percent(value: str, setting: str) -> str:
+    """A non-negative percentage like 5 or 2.5, as given; "" stays unset. Raises ValueError."""
+    v = value.strip()
+    if v and not re.fullmatch(r"[0-9]+(\.[0-9]+)?", v):
+        raise ValueError(f"{setting} must be a percentage like 5 or 2.5 (0 always warns), not {v!r}")
+    return v
+
+
 def allowable_host(host: str) -> bool:
     """A host Render's allow-list can name: a DNS name, not an IP address."""
     return bool(_HOST.match(host)) and not _IPV4.match(host)
@@ -159,6 +167,10 @@ class Config:
     # Seconds without a command before a migration sandbox suspends (see
     # DEFAULT_SANDBOX_IDLE_TIMEOUT). Applies to sandboxes created afterwards.
     sandbox_idle_timeout: int = DEFAULT_SANDBOX_IDLE_TIMEOUT
+    # KEYS_DISK_WARN_PERCENT for migration sandboxes created afterwards: the
+    # share of Heroku's database size from which preflight warns about the
+    # free disk replication keys take. "" leaves the sandbox's default (5).
+    keys_disk_warn_percent: str = ""
     # Outbound network policy of the build sandbox (see parse_network_policy).
     # Migration sandboxes get theirs from their URLs (migration_network_policy).
     build_network_policy: str = DEFAULT_BUILD_NETWORK_POLICY
@@ -197,6 +209,7 @@ class Config:
             default_plan=_env("SANDBOX_PLAN", "2c-4g"),
             sandbox_idle_timeout=parse_idle_timeout(_env("SANDBOX_IDLE_TIMEOUT_SECONDS",
                                                          str(DEFAULT_SANDBOX_IDLE_TIMEOUT))),
+            keys_disk_warn_percent=parse_percent(_env("KEYS_DISK_WARN_PERCENT"), "KEYS_DISK_WARN_PERCENT"),
             build_network_policy=_env("BUILD_NETWORK_POLICY", DEFAULT_BUILD_NETWORK_POLICY),
             git_sha=(_env("RENDER_GIT_COMMIT") or _env("GIT_SHA") or "dev"),
             poll_seconds=float(_env("STATUS_POLL_SECONDS", "30")),
@@ -208,6 +221,7 @@ class Config:
         parse_network_policy(self.build_network_policy, "BUILD_NETWORK_POLICY")
         parse_pg_majors(self.pg_client_majors)
         parse_idle_timeout(str(self.sandbox_idle_timeout))
+        parse_percent(self.keys_disk_warn_percent, "KEYS_DISK_WARN_PERCENT")
 
     # ------------------------------------------------------------ derived
     @property

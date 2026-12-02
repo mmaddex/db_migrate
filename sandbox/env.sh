@@ -96,9 +96,12 @@ umask 022
 # How much table data status.sh counts exactly per database on each run (the
 # app runs it every 30s), smallest tables first; the rest are estimated.
 : "${STATUS_EXACT_COUNT_MB:=32}"
+# keys.sh warns about the free disk adding replication keys takes on Heroku
+# only from this percentage of the database's size (a number, 0 = always).
+: "${KEYS_DISK_WARN_PERCENT:=5}"
 export SYNC_NAME SCHEMAS PGCONNECT_TIMEOUT PGAPPNAME WATCHDOG_INTERVAL \
   LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
-  STATUS_EXACT_COUNT_MB
+  STATUS_EXACT_COUNT_MB KEYS_DISK_WARN_PERCENT
 
 # Locale for tools; C.UTF-8 always exists in Debian.
 LC_ALL="${LC_ALL:-C.UTF-8}"

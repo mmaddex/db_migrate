@@ -47,6 +47,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$EXPECT" in *[!0-9a-f]*) die "--expect takes a sha256 hash" ;; esac
+[[ "$KEYS_DISK_WARN_PERCENT" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+  || die "KEYS_DISK_WARN_PERCENT must be a percentage like 5 or 2.5 (0 always warns), not '$KEYS_DISK_WARN_PERCENT'"
 
 OUT="$ARTIFACT_DIR/keys"
 # The comment on every column this script adds; keys.sql finds them by it.
@@ -93,6 +95,7 @@ EOF
   fi
   jq -n --argjson src "$src" --argjson dst_added "$dst_added" --argjson nulls "$nulls" \
     --argjson src_major "$SRC_MAJOR" --argjson min_major "$PG_MIN_MAJOR" \
+    --arg disk_warn_pct "$KEYS_DISK_WARN_PERCENT" \
     -f "$MIGRATE_HOME/keys.jq" >"$OUT/plan.tmp" || die "planning replication keys failed"
   jq -j '.add_sql' "$OUT/plan.tmp" >"$OUT/add_keys.sql"
   jq -j '.drop_sql' "$OUT/plan.tmp" >"$OUT/drop_keys.sql"

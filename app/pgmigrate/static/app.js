@@ -491,8 +491,9 @@ function keysSteps(v, running, cleanupDone) {
           <code>${esc(col)}</code> with a sequence default, filled in batches of 100 pages that pause as long as each batch
           took, with a <code>VACUUM</code> after each tenth of the table, and a unique index built with
           <code>CREATE INDEX CONCURRENTLY</code>. Load schema then copies the column, its default and the index to Render.</p>
-        ${kp.disk_needed ? `<div class="notice warn">Heroku needs up to about ${esc(kp.disk_needed)} of free disk for this,
-          plus room for the WAL it writes. Check the Heroku plan's disk headroom first.</div>` : ''}
+        ${kp.disk_needed && kp.disk_warn !== false ? `<div class="notice warn">Heroku needs up to about ${esc(kp.disk_needed)} of free disk for this,
+          plus room for the WAL it writes. ${kp.database_size ? `The database is ${esc(kp.database_size)}: check` : 'Check'} that the
+          Heroku plan's storage limit (<code>heroku pg:info</code>) leaves room for both.</div>` : ''}
         ${sqlBlock('add_keys', 'SQL for Heroku', kp.add_sql)}
         <p class="hint">Paste it into <code>heroku pg:psql -a &lt;app&gt;</code> and run preflight again, or let this app run it
           with the migration's Heroku credentials: each statement and its result appear under Activity, then preflight

@@ -172,9 +172,10 @@ echo "bash $BASH_VERSION"
       seq_lit: "'"'"'public.audit_log_mig_id_seq'"'"'", idx: "audit_log_mig_id_key",
       idx_q: "public.audit_log_mig_id_key", idx_state: null}'
   }
-  keys_plan() { # keys_plan SRC_MAJOR TABLE_JSON
-    jq -n --argjson src "{\"tables\": [$2], \"added\": []}" --argjson dst_added '[]' --argjson nulls '{}' \
-      --argjson src_major "$1" --argjson min_major 14 -f "$ROOT/sandbox/keys.jq"
+  keys_plan() { # keys_plan SRC_MAJOR TABLE_JSON [DATABASE_BYTES (2 GiB)] [KEYS_DISK_WARN_PERCENT (5)]
+    jq -n --argjson src "{\"tables\": [$2], \"added\": [], \"database_bytes\": ${3:-2147483648}}" \
+      --argjson dst_added '[]' --argjson nulls '{}' --argjson src_major "$1" --argjson min_major 14 \
+      --arg disk_warn_pct "${4:-5}" -f "$ROOT/sandbox/keys.jq"
   }
   big="$(table 1073741824 104857600 10000000)"
   p16="$(keys_plan 16 "$big")"
@@ -192,8 +193,25 @@ echo "bash $BASH_VERSION"
   # a tenth of 1 GiB (above the 10000-page minimum) twice, the indexes again, 30 bytes x 10M rows
   check "keys disk estimate" "591 MB" "$(jq -r .disk_needed <<<"$p16")"
   check "keys disk estimate per table" "591 MB" "$(jq -r '.tables[0].disk_needed' <<<"$p16")"
-  jq -e '.report[] | select(.level == "WARN" and (.text | startswith("adding the replication keys needs up to about 591 MB of free disk on Heroku (public.audit_log 591 MB)")))' <<<"$p16" >/dev/null && v=yes || v=no
-  check "keys disk warning" yes "$v"
+  disk_line() { jq -r '[.report[] | select(.text | startswith("adding the replication keys")) | "\(.level) \(.text)"] | join("\n")'; }
+  # 591 MB of a 2 GB database is over KEYS_DISK_WARN_PERCENT's default 5%.
+  check "keys disk warning" \
+    "WARN adding the replication keys needs up to about 591 MB of free disk on Heroku (public.audit_log 591 MB), plus room for the WAL it writes. The database is 2 GB: check that the Heroku plan's storage limit (heroku pg:info) leaves room for both" \
+    "$(disk_line <<<"$p16")"
+  check "keys disk warning flag" true "$(jq -r .disk_warn <<<"$p16")"
+  check "keys database size" "2 GB" "$(jq -r .database_size <<<"$p16")"
+  # Of a 20 GB database it's 2.9%: INFO, and the web app shows no warning.
+  p20="$(keys_plan 16 "$big" 21474836480)"
+  check "keys disk under the threshold" \
+    "INFO adding the replication keys needs up to about 591 MB of free disk on Heroku (public.audit_log 591 MB), less than KEYS_DISK_WARN_PERCENT (5%) of the database's 20 GB" \
+    "$(disk_line <<<"$p20")"
+  check "keys disk under the threshold flag" false "$(jq -r .disk_warn <<<"$p20")"
+  check "keys disk estimate under the threshold" "591 MB" "$(jq -r .disk_needed <<<"$p20")"
+  check "keys disk threshold of 2.5%" true "$(keys_plan 16 "$big" 21474836480 2.5 | jq -r .disk_warn)"
+  check "keys disk threshold of 0 always warns" true "$(keys_plan 16 "$(table 24576 16384 500)" 21474836480 0 | jq -r .disk_warn)"
+  check "keys disk warning without the database's size" \
+    "WARN adding the replication keys needs up to about 591 MB of free disk on Heroku (public.audit_log 591 MB), plus room for the WAL it writes. Check that the Heroku plan's storage limit (heroku pg:info) leaves room for both" \
+    "$(keys_plan 16 "$big" null | disk_line)"
   check "keys small table estimate" "58 kB" "$(keys_plan 16 "$(table 24576 16384 500)" | jq -r .disk_needed)"
   check "keys add SQL doesn't depend on the table's size" "$sql" \
     "$(keys_plan 16 "$(table 2147483648 1 77)" | jq -r .add_sql)"
@@ -201,6 +219,7 @@ echo "bash $BASH_VERSION"
   p13="$(keys_plan 13 "$big")"
   check "keys: no SQL on Postgres 13" "" "$(jq -r .add_sql <<<"$p13")"
   check "keys: no disk estimate on Postgres 13" null "$(jq -r .disk_needed <<<"$p13")"
+  check "keys: no disk warning on Postgres 13" false "$(jq -r .disk_warn <<<"$p13")"
   check "keys: Postgres 13 blocker" \
     "BLOCKER tables without a primary key (Bucardo cannot replicate them): public.audit_log. Heroku runs Postgres 13, and pg-migrate supports Postgres 14 and above: upgrade it, then run preflight again" \
     "$(jq -r '[.report[] | "\(.level) \(.text)"] | join("\n")' <<<"$p13")"
