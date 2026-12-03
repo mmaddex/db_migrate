@@ -17,11 +17,11 @@
 #                         internal URL when this service is in the database's
 #                         region. That user can only read until cutover.
 #
-# The Blueprint also creates a small database, pg-loadtest-history, where the
+# The Blueprint also creates a small database, pgloadtesthistory, where the
 # app keeps its timeline so a restart or deploy doesn't lose it. It is the
 # app's own: don't point LOADTEST_HISTORY_URL at Heroku or Render.
 databases:
-  - name: pg-loadtest-history
+  - name: pgloadtesthistory
     plan: 0.1c-256mb
     region: virginia
     postgresMajorVersion: "17"
@@ -67,7 +67,7 @@ services:
         value: "5000"
       - key: LOADTEST_HISTORY_URL
         fromDatabase:
-          name: pg-loadtest-history
+          name: pgloadtesthistory
           property: connectionString
       # Days of timeline kept; 0 keeps everything.
       - key: LOADTEST_HISTORY_DAYS
