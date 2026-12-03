@@ -220,11 +220,34 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
    materialized views and sequences. That user can't write, call `nextval`
    or change the schema until cutover. See
    [docs/runbook.md](docs/runbook.md#reading-render-before-cutover).
-3. **Start sync** configures one Bucardo relgroup and one sync with
-   `onetimecopy=1`. Bucardo copies everything, then replicates changes. A
-   watchdog restarts Bucardo or the local Postgres if either stops. It also
-   restarts Bucardo when it's running without the sync, which happens when a
-   database was unreachable as Bucardo started.
+3. **Copy data** copies the rows with `pg_dump` and `pg_restore`, then
+   starts replication. It does these things in this order:
+   1. It configures one Bucardo relgroup and one sync with `onetimecopy=0`,
+      and Bucardo puts its triggers on every table on Heroku, one table at a
+      time (`start_sync.sh --configure-only`). From then on, Heroku records
+      every change in Bucardo's delta tables. Bucardo doesn't run yet, so the
+      changes wait there.
+   2. It empties Render's tables with `TRUNCATE`.
+   3. It exports a snapshot on Heroku, and keeps that transaction open until
+      the copy ends. Every `pg_dump` reads from this snapshot, so the copy is
+      one point in time.
+   4. It copies `COPY_JOBS` tables at a time (default 4, or `--jobs N`),
+      largest first. For each table, `pg_dump --data-only` is piped into
+      `pg_restore` on Render, in one transaction. Nothing is written to the
+      sandbox's disk. Load schema deferred the indexes, so Render maintains
+      only the primary keys and the unique indexes that foreign keys and
+      Bucardo need while the rows load.
+   5. It runs `start_sync.sh`, which starts Bucardo. Bucardo replays the
+      changes Heroku recorded since step 1, then keeps replicating. A change
+      made between steps 1 and 3 is in the copy too. Bucardo replays a
+      change by deleting the row on Render and copying Heroku's current
+      version, so it does no harm to apply a change twice.
+
+   If a table fails, the step stops. A rerun empties Render's tables and
+   copies them all again. Once the data is copied, a rerun only starts the
+   sync. A watchdog restarts Bucardo or the local Postgres if either stops.
+   It also restarts Bucardo when it's running without the sync, which
+   happens when a database was unreachable as Bucardo started.
 4. **Build indexes** creates every deferred index `CONCURRENTLY` on Render
    after the copy. Getsafe measured more than 100x faster copies this way.
    - Bucardo keeps replicating during the build, and the new indexes
@@ -294,7 +317,7 @@ pay for it while nothing happens:
 - **When it stays awake.** Processes left running in the background don't
   count as activity, so the app keeps the sandbox busy with status checks:
   - while a step runs (its own polling does this too);
-  - from **Start sync** until a **Cut over** that succeeds, or **Reset Render
+  - from **Copy data** until a **Cut over** that succeeds, or **Reset Render
     target**, because Bucardo must keep replicating. If the sandbox suspends
     anyway, for example because the web app was down for longer than the
     timeout, the next status check wakes it.
@@ -412,6 +435,17 @@ all of these.
 
 ## What testing taught us
 
+- **Bucardo's own initial copy left tables two to three times their size.**
+  In a load test, Bucardo and the Render database restarted during the
+  initial copy (`onetimecopy=1`). Each time the copy started again, Bucardo
+  emptied the tables on Render with `DELETE` and then copied them again. The
+  space of the deleted rows stayed in each table: the database was 7.5 GB on
+  Render and 3.9 GB on Heroku. Each query that scanned a table read two to
+  three times the pages, and less of the data fit in memory. Now Copy data
+  copies with `pg_dump` and `pg_restore` and empties the tables with
+  `TRUNCATE`, which gives the space back. The sync has `onetimecopy=0`, so
+  Bucardo never copies. To repair a database that already has this problem,
+  run `VACUUM FULL` on each table.
 - **Two concurrent index builds on one table deadlock.** The second waits
   for the table lock. Before the first can finish, it waits for every older
   transaction, the second's included. Postgres then cancels the first, after
@@ -474,9 +508,15 @@ all of these.
 - Rows added to an extension's own tables are not migrated. Preflight warns
   about custom SRIDs in PostGIS's `spatial_ref_sys`, with SQL that adds them
   on Render, but not about other extensions' tables.
-- Start sync can fail with `too many connections for role` when the app
-  leaves Bucardo no connections. Rerun it once the cause is gone
-  (docs/runbook.md, "If something goes wrong").
+- Copy data can fail with `too many connections for role` when the app
+  leaves pg-migrate and Bucardo no connections. Rerun it once the cause is
+  gone (docs/runbook.md, "If something goes wrong").
   [docs/future-work.md](docs/future-work.md) proposes a connection check
-  before Bucardo starts. Start sync doesn't deadlock with the app's writes:
+  before Bucardo starts. Copy data doesn't deadlock with the app's writes:
   Bucardo adds its triggers one table at a time.
+- A failed copy starts again from the first table. Copy data doesn't resume
+  from the tables it already copied.
+- While Copy data runs, its open transaction on Heroku stops vacuum from
+  removing rows that were deleted or updated after the copy began, and
+  Bucardo's delta tables on Heroku grow with every write. On a busy
+  database, check Heroku's disk before a long copy.

@@ -255,7 +255,7 @@ async function renderList() {
 function listRow(v) {
   const s = remote(v);
   let rows = '–';
-  if (s && s.totals && s.totals.source_rows && s.markers && s.markers['sync.started'] && !v.torn_down) {
+  if (s && s.totals && s.totals.source_rows && s.markers && (s.markers['sync.started'] || s.phase === 'copying') && !v.torn_down) {
     const pct = Math.min(100, Math.round((100 * s.totals.target_rows) / s.totals.source_rows));
     rows = `<div class="num">${fmtNum(s.totals.target_rows)} / ${fmtNum(s.totals.source_rows)}</div>
       <div class="bar" title="${pct}%"><span style="width:${pct}%"></span></div>`;
@@ -550,7 +550,7 @@ function stepModel(v) {
   const invalidLeft = invalidIndexes(s).length;
   const imported = system && system.latest_image && system.latest_image.tag;
   const cleanupDone = !!(mk['cleanup_source.done'] || v.cleanup_done_locally);
-  // Only Start sync puts Bucardo objects on Heroku; without it there's nothing to clean up.
+  // Only Copy data (and Start sync, which it runs) puts Bucardo objects on Heroku; without it there's nothing to clean up.
   const forceTeardown = !cleanupDone && v.sync_started === false;
   const keys = keysSteps(v, running, cleanupDone);
   const superuser = superuserStep(v, running, cleanupDone);
@@ -574,9 +574,11 @@ function stepModel(v) {
     { key: 'schema', title: 'Load schema', done: !!mk['schema.done'],
       desc: v.preflight && v.preflight.passed ? 'Loads the schema into Render without its indexes.' : 'Loads the schema into Render without its indexes. Needs a passing preflight.',
       enabled: running && !mk['schema.done'] && !!(v.preflight && v.preflight.passed) },
-    { key: 'start_sync', title: 'Start replication', done: !!mk['sync.started'] && phase && !['copying'].includes(phase),
-      desc: phase === 'copying' ? 'Initial copy in progress.' : 'Bucardo copies every table, then keeps replicating changes.',
-      enabled: running && !!mk['schema.done'] && !mk['cutover.done'] },
+    { key: 'copy_data', title: 'Copy data', done: !!mk['copy.done'] && !!mk['sync.started'] && phase && !['copying'].includes(phase),
+      desc: phase === 'copying' ? `Copy in progress: ${esc(s.phase_detail || '')}`
+        : mk['copy.done'] && !mk['sync.started'] ? 'The data is copied, but the sync didn\'t start. Run this again: it skips the copy and starts the sync.'
+          : 'Puts Bucardo\'s triggers on Heroku, copies every table with pg_dump and pg_restore, then starts Bucardo to replay what changed during the copy.',
+      enabled: running && !!mk['schema.done'] && !mk['sync.started'] && !mk['cutover.done'] },
     // Not done while indexes are left invalid, so it can run again and rebuild them.
     { key: 'build_indexes', title: 'Build indexes', done: !!mk['indexes.done'] && !invalidLeft,
       desc: invalidLeft ? `${invalidLeft === 1 ? 'An index on Render is' : `${invalidLeft} indexes on Render are`} invalid (see Status). Running this again drops and rebuilds ${invalidLeft === 1 ? 'it' : 'them'}.`
@@ -703,16 +705,16 @@ const MORE_INFO = {
     links: [],
   },
   start_sync: {
-    text: 'Reruns `start_sync.sh`, the Start sync script. It skips each step that is already done, so it starts control Postgres, '
+    text: 'Reruns `start_sync.sh`, the script Copy data ends with. It skips each step that is already done, so it starts control Postgres, '
       + 'Bucardo (`bucardo start`) and the watchdog if they stopped, and restarts Bucardo if it is running without the sync (it couldn\'t validate the sync while a database was unreachable). '
       + 'The watchdog is pg-migrate\'s, not Bucardo\'s: it restarts Bucardo when it dies or runs without the sync. '
-      + 'Once the initial copy has finished, Bucardo resumes replicating changes and doesn\'t copy again.',
+      + 'Bucardo never copies the data (`onetimecopy=0`): it resumes replicating the changes waiting on Heroku.',
     links: [['Bucardo: start', `${BUCARDO_CLI}#starting-bucardo`], ['add sync', 'https://bucardo.org/Bucardo/cli/add_sync'],
       ['onetimecopy', 'https://bucardo.org/Bucardo/operations/onetimecopy']],
   },
   reset_target: {
     text: 'Runs `reset_target.sh`: `bucardo stop`, truncates every migrated table on Render, drops the indexes Build indexes made, '
-      + 'and deletes Bucardo\'s configuration and its schema on Render. Bucardo\'s triggers stay on Heroku. Run Start sync to copy again.',
+      + 'and deletes Bucardo\'s configuration and its schema on Render. Bucardo\'s triggers stay on Heroku. Run Copy data to copy again.',
     links: [['Bucardo: stop', `${BUCARDO_CLI}#stopping-bucardo`]],
   },
   delete: {

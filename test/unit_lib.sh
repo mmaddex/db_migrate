@@ -285,6 +285,20 @@ EOF
     "$(jq -r '[.report[] | "\(.level) \(.text)"] | join("\n")' <<<"$p13")"
   check "keys: Postgres 13 reason on the table" \
     "Heroku runs Postgres 13, and pg-migrate supports Postgres 14 and above" "$(jq -r '.tables[0].manual' <<<"$p13")"
+
+  # acquire_lock: one step at a time, but copy_data.sh runs start_sync.sh
+  # under its own lock (MIGRATE_LOCK_HELD), and only that one child.
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$STATE_DIR"
+    v="$(
+      acquire_lock
+      ( acquire_lock ) 2>/dev/null && echo free || echo held
+      MIGRATE_LOCK_HELD=1 bash -c '. "$1/sandbox/env.sh"; acquire_lock && echo "handed:${MIGRATE_LOCK_HELD:-unset}"
+        ( acquire_lock ) 2>/dev/null && echo free || echo held' _ "$ROOT" 2>/dev/null
+    )"
+    check "lock: held, handed to one child, not to its children" "held handed:unset held" "$(printf '%s\n' "$v" | paste -sd' ' -)"
+    check "lock: free once the step ends" got "$( ( acquire_lock && echo got ) 2>/dev/null || echo held)"
+  fi
   exit $fails
 ) || fails=$((fails + $?))
 

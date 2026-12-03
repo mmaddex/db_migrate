@@ -18,8 +18,9 @@
 # Flow: preflight (blocked by missing grant, then by tables without a key
 # Bucardo can use; PostGIS's spatial_ref_sys, which the app role can't put
 # triggers on, left out, and the SQL it shows for its custom SRID run on
-# Render) -> keys.sh add -> preflight passes -> schema -> start_sync
-# -> copy -> reset_target -> start_sync again -> copy -> build_indexes
+# Render) -> keys.sh add -> preflight passes -> schema -> copy_data
+# (Bucardo's triggers, one snapshot, pg_dump | pg_restore, then the sync)
+# -> reset_target -> copy_data failing on a table, then again -> build_indexes
 # (detached job) -> watchdog restart test -> Render outage while Bucardo
 # starts, healed by start_sync, then by the watchdog -> writes during replication ->
 # status with a locked table -> cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
@@ -394,19 +395,29 @@ if [ "$E2E_SUPERUSER" = yes ]; then
 fi
 
 # ---------------------------------------------------------- first sync run
-step "start_sync.sh with writes running, some locking tables in the opposite order to Bucardo; wait for the copy"
+step "copy_data.sh with writes running, some locking tables in the opposite order to Bucardo; wait for the copy"
 start_writer
 start_lock_order_writers
 sleep 2
 deadlocks_before="$(src_deadlocks)"
-mig /opt/migrate/start_sync.sh
+mig /opt/migrate/copy_data.sh --jobs 3
 stop_lock_order_writers
-[ "$(src_deadlocks)" = "$deadlocks_before" ] || fail "$(( $(src_deadlocks) - deadlocks_before )) deadlock(s) on the source during start_sync"
-mig grep -q 'Bucardo adds its triggers on Heroku one table at a time' /var/lib/migrate/logs/migrate.log || fail "start_sync didn't validate one table at a time"
+[ "$(src_deadlocks)" = "$deadlocks_before" ] || fail "$(( $(src_deadlocks) - deadlocks_before )) deadlock(s) on the source during copy_data"
+mig grep -q 'Bucardo adds its triggers on Heroku one table at a time' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't have Bucardo validate one table at a time"
 [ "$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "
   SELECT s.herd || ' ' || (SELECT count(*) FROM bucardo.herd WHERE name = 'migrate_test_stage')
   FROM bucardo.sync s WHERE s.name = 'migrate_test'")" = "migrate_test 0" ] || fail "sync isn't on its full relgroup, or the stage relgroup is left over"
 pass "Bucardo validated one table at a time: no deadlock with writers that lock tables in the other order"
+# The order that loses no write: Bucardo's triggers, then the snapshot every
+# pg_dump reads from, then the copy, then Bucardo, which replays the rest.
+order="$(mig grep -o -e 'Bucardo is configured' -e 'snapshot [0-9A-Fa-f-]* exported on Heroku' -e 'copied [0-9]* table(s) in' \
+  -e 'Bucardo is running sync' /var/lib/migrate/logs/migrate.log \
+  | sed -E 's/^snapshot [0-9A-Fa-f-]+ /snapshot /; s/^copied [0-9]+ .*/copied/' | uniq | paste -sd'|' -)"
+[ "$order" = "Bucardo is configured|snapshot exported on Heroku|copied|Bucardo is running sync" ] || fail "copy_data's steps ran in this order: $order"
+mig grep -q 'copied public.orders in' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't copy public.orders with pg_dump | pg_restore"
+[ "$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "SELECT onetimecopy FROM bucardo.sync WHERE name = 'migrate_test'")" = 0 ] \
+  || fail "the sync has onetimecopy on: Bucardo would copy the data itself"
+pass "triggers, then one snapshot, then pg_dump | pg_restore of each table, then Bucardo with onetimecopy=0"
 mig grep -q 'Bucardo already installed' /var/lib/migrate/logs/migrate.log || fail "the image's control database has no Bucardo"
 ! mig grep -q 'installing Bucardo' /var/lib/migrate/logs/migrate.log || fail "start_sync installed Bucardo, which the image already has"
 pass "Bucardo came installed with the image"
@@ -416,7 +427,8 @@ wait_phase copied 300
   || fail "Bucardo replicates spatial_ref_sys, which PostGIS owns"
 [ "$(src -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.spatial_ref_sys'::regclass")" = 0 ] || fail "Bucardo put triggers on spatial_ref_sys"
 mig grep -q 'leaving out public.spatial_ref_sys: an extension owns it' /var/lib/migrate/logs/migrate.log || fail "start_sync didn't say it left out spatial_ref_sys"
-pass "Bucardo left out public.spatial_ref_sys"
+! mig grep -q 'copying public.spatial_ref_sys' /var/lib/migrate/logs/migrate.log || fail "copy_data copied spatial_ref_sys, which PostGIS owns"
+pass "Bucardo and copy_data left out public.spatial_ref_sys"
 
 step "reset_target.sh returns Render to the post-schema state"
 stop_writer
@@ -427,16 +439,37 @@ mig /opt/migrate/reset_target.sh --confirm
 [ "$(dst -c "SELECT string_agg(srid::text, ',' ORDER BY srid) FROM public.spatial_ref_sys")" = 3857,4326,910001 ] \
   || fail "reset_target changed PostGIS's spatial_ref_sys"
 [ "$(mig /opt/migrate/status.sh --json | jq -r .phase)" = schema-loaded ] || fail "phase after reset"
-mig /opt/migrate/status.sh --json | jq -e '.processes.bucardo == false and .processes.watchdog == false' >/dev/null || fail "Bucardo or watchdog still running after reset"
+mig /opt/migrate/status.sh --json | jq -e '.processes.bucardo == false and .processes.watchdog == false and .markers["copy.done"] == null' >/dev/null \
+  || fail "Bucardo or watchdog still running, or the copy still marked done, after reset"
 pass "target empty, Bucardo stopped, local config cleared"
 
 # --------------------------------------------------------- second sync run
-step "start_sync.sh again (rerun after reset), with writes running"
+step "copy_data.sh after reset, as a detached job, fails on a table Render rejects; the rerun copies every table again"
 start_writer
-mig /opt/migrate/start_sync.sh
-mig grep -q 'installing Bucardo' /var/lib/migrate/logs/migrate.log || fail "start_sync did not reinstall Bucardo after reset_target dropped it"
-pass "Bucardo reinstalled after reset"
+# A CHECK that rejects every row, which session_replication_role doesn't
+# turn off: pg_restore's COPY into public.products fails.
+admin_dst -c "ALTER TABLE public.products ADD CONSTRAINT e2e_reject CHECK (false) NOT VALID"
+mig /opt/migrate/job.sh start copy_data.sh >/dev/null
+set +e; mig /opt/migrate/job.sh wait copy_data.sh 600; rc=$?; set -e
+[ $rc -ne 0 ] || fail "copy_data.sh succeeded although Render rejects every row of public.products"
+mig /opt/migrate/job.sh tail copy_data.sh 40 | grep -q 'failed to copy: .*public\.products' \
+  || { mig /opt/migrate/job.sh tail copy_data.sh 40; fail "copy_data didn't name the table that failed"; }
+mig grep -q 'installing Bucardo' /var/lib/migrate/logs/migrate.log || fail "copy_data did not reinstall Bucardo after reset_target dropped it"
+st="$(mig /opt/migrate/status.sh --json)"
+jq -e '.phase == "schema-loaded" and (.phase_detail | test("last copy failed")) and .processes.bucardo == false and .healthy' >/dev/null <<<"$st" \
+  || { jq -c '{phase, phase_detail, healthy, processes, errors}' <<<"$st"; fail "status after a failed copy"; }
+pass "the copy failed on public.products, Bucardo didn't start, and status says to run it again"
+admin_dst -c "ALTER TABLE public.products DROP CONSTRAINT e2e_reject"
+# TRUNCATE gives a table a new file; DELETE, as Bucardo's onetimecopy used,
+# keeps the old one and the dead rows' space in it.
+filenode="$(dst -c "SELECT pg_relation_filenode('public.products')")"
+mig /opt/migrate/copy_data.sh
+[ "$(dst -c "SELECT pg_relation_filenode('public.products')")" != "$filenode" ] || fail "the rerun didn't empty public.products with TRUNCATE"
+pass "the rerun emptied Render's tables with TRUNCATE and copied every table"
 mig /opt/migrate/start_sync.sh >/dev/null 2>&1 || fail "start_sync.sh is not idempotent"
+out="$(mig /opt/migrate/copy_data.sh 2>&1)" || { printf '%s\n' "$out"; fail "copy_data.sh failed once the data was copied"; }
+grep -q 'data already copied' <<<"$out" || { printf '%s\n' "$out"; fail "copy_data.sh didn't skip the copy once the data was copied"; }
+pass "copy_data.sh and start_sync.sh are idempotent once the data is copied"
 wait_phase copied 300
 mig /opt/migrate/status.sh >"${TMPDIR:-/tmp}/pgm-status.txt"; head -n 14 "${TMPDIR:-/tmp}/pgm-status.txt"
 if [ "$E2E_SUPERUSER" = yes ]; then

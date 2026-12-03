@@ -68,6 +68,10 @@ ACTIONS: list[Action] = [
     # destructive steps.
     Action("add_keys", "Add replication keys", "remote", "keys.sh", ("add", "--confirm"), destructive=True),
     Action("schema", "Load schema", "remote", "schema.sh"),
+    # pg_dump | pg_restore of every table, then starts the sync (start_sync.sh).
+    Action("copy_data", "Copy data", "remote", "copy_data.sh"),
+    # Rerunning start_sync.sh heals Bucardo, control Postgres and the watchdog
+    # (the "Restart Bucardo / watchdog" button). Copy data starts it first.
     Action("start_sync", "Start sync", "remote", "start_sync.sh"),
     Action("build_indexes", "Build indexes", "remote", "build_indexes.sh"),
     Action("status_exact", "Exact row counts", "remote", "status.sh", ("--exact",), read_only=True),
@@ -84,6 +88,9 @@ ACTIONS: list[Action] = [
     Action("teardown", "Tear down sandbox", "teardown", destructive=True),
 ]
 BY_NAME = {a.name: a for a in ACTIONS}
+# The steps that put Bucardo's triggers on Heroku and start it: Copy data,
+# and Start sync (which Copy data runs, and the Restart button reruns).
+SYNC_ACTIONS = ("copy_data", "start_sync")
 
 PREFLIGHT_LINE = re.compile(r"^(BLOCKER|WARN|INFO):\s+(.*)$")
 ARTIFACT_LIMIT = 200 * 1024 * 1024
@@ -478,8 +485,8 @@ class Engine:
             sb = await self.ops.get_sandbox(sid)
         running = bool(sb and sb["status"] == "running")
         if ctx.data.get("force"):
-            # Only Start sync puts anything of Bucardo's on Heroku.
-            if await self.store.has_job(m["id"], "start_sync"):
+            # Only Copy data and Start sync put anything of Bucardo's on Heroku.
+            if await self.store.has_job(m["id"], *SYNC_ACTIONS):
                 raise JobFailed("a sync was started on this migration, so Bucardo may have objects on Heroku: "
                                 "run Clean up Heroku first")
             await self.note(ctx, "no sync was ever started on this migration, so Bucardo has nothing on Heroku: "
@@ -715,7 +722,7 @@ class Engine:
 
 
 def bucardo_should_run(migration: dict, last_sync_job: dict | None) -> bool:
-    """Whether Bucardo is meant to be replicating: from Start sync until Cut
+    """Whether Bucardo is meant to be replicating: from Copy data until Cut
     over or Reset Render target stops it. The sandbox must stay awake all
     that time.
 
@@ -723,12 +730,12 @@ def bucardo_should_run(migration: dict, last_sync_job: dict | None) -> bool:
     the processes a step leaves running in the background (Bucardo, the
     watchdog) don't count, so the status checks keep it awake (worker.py).
     The sandbox's own markers say whether Bucardo should run, and so does
-    the job history, in case the check after Start sync didn't get through.
+    the job history, in case the check after Copy data didn't get through.
     """
     s = (migration.get("status") or {}).get("status") or {}
     mk = s.get("markers") or {}
     return bool((mk.get("sync.started") and not mk.get("cutover.done"))
-                or (last_sync_job and last_sync_job["action"] == "start_sync"))
+                or (last_sync_job and last_sync_job["action"] in SYNC_ACTIONS))
 
 
 async def status_report(cfg: Config, ops: RenderOps, migration: dict, *, probe: bool = True,

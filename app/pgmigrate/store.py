@@ -175,10 +175,10 @@ class Store:
                FROM jobs WHERE migration_id IS NOT DISTINCT FROM %s ORDER BY started_at DESC LIMIT %s""",
             migration_id, limit)
 
-    async def has_job(self, migration_id: str, action: str) -> bool:
-        """Whether a job for this action was ever queued for the migration."""
-        return await self._one("SELECT 1 AS x FROM jobs WHERE migration_id = %s AND action = %s LIMIT 1",
-                               migration_id, action) is not None
+    async def has_job(self, migration_id: str, *actions: str) -> bool:
+        """Whether a job for any of these actions was ever queued for the migration."""
+        return await self._one("SELECT 1 AS x FROM jobs WHERE migration_id = %s AND action = ANY(%s) LIMIT 1",
+                               migration_id, list(actions)) is not None
 
     async def active_job(self, migration_id: str | None) -> dict | None:
         return await self._one(
@@ -192,12 +192,13 @@ class Store:
                                "LIMIT 1", migration_id) is not None
 
     async def last_sync_job(self, migration_id: str) -> dict | None:
-        """The latest job that started or stopped replication: any Start sync
-        (a failed one may have started Bucardo), or a Cut over or Reset Render
-        target that succeeded (each stops Bucardo)."""
+        """The latest job that started or stopped replication: any Copy data or
+        Start sync (a failed one may have started Bucardo), or a Cut over or
+        Reset Render target that succeeded (each stops Bucardo)."""
         return await self._one(
             """SELECT id, action, state, started_at FROM jobs WHERE migration_id = %s
-                 AND (action = 'start_sync' OR (action IN ('cutover', 'reset_target') AND state = 'succeeded'))
+                 AND (action IN ('copy_data', 'start_sync')
+                      OR (action IN ('cutover', 'reset_target') AND state = 'succeeded'))
                ORDER BY started_at DESC LIMIT 1""", migration_id)
 
     async def runnable_jobs(self) -> list[dict]:

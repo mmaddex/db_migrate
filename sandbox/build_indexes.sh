@@ -41,7 +41,7 @@ copy_rc=0; reason="$(copy_done)" || copy_rc=$?
 case $copy_rc in
   0) ;;
   2) die "can't confirm the initial copy finished ($reason); retry once that's over" ;;
-  *) die "the initial copy has not finished ($reason); wait for status.sh to report phase 'copied'" ;;
+  *) die "the copy has not finished ($reason); run copy_data.sh and wait for status.sh to report phase 'copied'" ;;
 esac
 if has_state indexes.done; then
   log "indexes already built at $(state_time indexes.done); checking them again and rebuilding any that are invalid"

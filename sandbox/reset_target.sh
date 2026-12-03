@@ -5,7 +5,7 @@
 #   reset_target.sh --confirm --drop-schema  drop and recreate $SCHEMAS entirely
 #
 # Also stops Bucardo and the watchdog, drops the bucardo schema on Render,
-# and clears the local Bucardo configuration (start_sync.sh reinstalls it).
+# and clears the local Bucardo configuration (copy_data.sh reinstalls it).
 # Bucardo's triggers on Heroku are left in place; run cleanup_source.sh if
 # you are not rerunning soon.
 set -euo pipefail
@@ -66,13 +66,14 @@ if [ "$(psql_dst -c "SELECT count(*) FROM pg_namespace WHERE nspname = 'bucardo'
 fi
 
 # Local Bucardo configuration: drop the control database; start_local.sh
-# reinstalls it on the next start_sync.sh.
+# reinstalls it on the next copy_data.sh.
 if local_pg_running && bucardo_installed; then
   log "dropping local Bucardo control database"
   CTL_DB=postgres psql_ctl -c "DROP DATABASE bucardo" >/dev/null || die "could not drop local bucardo database"
 fi
 rm -f "$BUCARDO_PIDDIR"/*.pid "$BUCARDO_PIDDIR"/fullstopbucardo 2>/dev/null || true
 
-clear_state sync.started indexes.done indexes.running cutover.started bucardo.stopped_intentionally watchdog.stop
-say "reset_target: Render is back to the post-schema state$([ $DROP_SCHEMA = 1 ] && echo ' (schemas dropped; run schema.sh again)')."
+clear_state copy.done sync.started indexes.done indexes.running cutover.started bucardo.stopped_intentionally watchdog.stop
+rm -f "$COPY_TOTAL" "$COPY_COPIED"
+say "reset_target: Render is back to the post-schema state$([ $DROP_SCHEMA = 1 ] && echo ' (schemas dropped; run schema.sh again)' || echo '; run copy_data.sh to copy again')."
 say "Bucardo triggers remain on Heroku; run cleanup_source.sh --confirm if you are not rerunning soon."

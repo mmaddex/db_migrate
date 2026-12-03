@@ -20,7 +20,7 @@ page; its output streams into **Activity** and stays there.
 2. **Create sandbox.** It starts from the newest image with no lifetime
    limit. Between steps it suspends after 5 minutes idle
    (`SANDBOX_IDLE_TIMEOUT_SECONDS`), and each step wakes it. It stays awake
-   from Start sync until cutover, while Bucardo replicates. Its outbound
+   from Copy data until cutover, while Bucardo replicates. Its outbound
    network access is unrestricted, because Render's allow-lists admit HTTPS
    only and would block Postgres. The Sandbox step shows the allow-list it
    would have: the two database hosts, the Slack webhook if set, and
@@ -130,8 +130,24 @@ Give them a key by hand.
 1. **Freeze schema migrations** on the Heroku app until cutover. DDL is not
    replicated. Cut over refuses to run if the indexes differ, but checks
    nothing else about the schema.
-2. **Load schema**, then **Start sync**. Status shows `Copying` until the
-   initial copy is done, then `Copied`.
+2. **Load schema**, then **Copy data**. Copy data does three things:
+   - It puts Bucardo's triggers on every table on Heroku. From then on,
+     Heroku records each change for Bucardo.
+   - It copies every table with `pg_dump` piped into `pg_restore`, 4 tables
+     at a time and largest first (`COPY_JOBS`), from one snapshot taken
+     after the triggers went on.
+   - It starts Bucardo, which replays the changes made during the copy and
+     then keeps replicating.
+
+   Status shows `Copying` and how many tables are copied, then `Copied`. If
+   the step fails, its log names the table and the error. Fix the cause, then
+   run the step again: it empties Render's tables with `TRUNCATE` and copies
+   them all again. If only the sync failed to start, a rerun skips the copy.
+
+   For the whole copy, Copy data keeps a transaction open on Heroku.
+   During that time, vacuum on Heroku can't remove rows that were deleted
+   or updated after the copy began, and Bucardo's delta tables grow with each
+   write. On a busy database, check Heroku's disk before a long copy.
 3. **Build indexes.** It can take hours on a large database. It runs detached
    in the sandbox, so redeploying or restarting the app doesn't stop it.
    If the sandbox dies mid-build, Render keeps building the current index.
@@ -272,7 +288,7 @@ migration. Each migration gets its own sandbox.
    create `migration_super_user` again.
 4. **Tear down** saves a final copy of the artifacts and terminates the
    sandbox. It refuses until the cleanup has succeeded, unless no sync was
-   ever started: only **Start sync** puts anything of Bucardo's on Heroku. A
+   ever started: only **Copy data** puts anything of Bucardo's on Heroku. A
    sandbox that never got that far, for example one that couldn't reach the
    databases, can be torn down without the cleanup check. It also refuses
    while `migration_super_user` is still a superuser on Render: once the
@@ -306,15 +322,16 @@ are in `sandbox/`.
   sandbox's outbound IP for the Render database's inbound IP rules, whether
   each database's port accepts a TCP connection, and whether the control
   Postgres, Bucardo and the watchdog are running. See [spike.md](spike.md).
-- **Restart Bucardo / watchdog** reruns `start_sync.sh`, the Start sync
-  script. It skips each step that is already done:
+- **Restart Bucardo / watchdog** reruns `start_sync.sh`, the script that
+  Copy data runs first with `--configure-only` (steps 1 to 5 below) and
+  again at the end. It skips each step that is already done:
   1. Start the local control Postgres, which holds Bucardo's configuration.
   2. `bucardo add db` for Heroku and Render
      ([add database](https://bucardo.org/Bucardo/cli/add_database)).
   3. `bucardo add all tables` into one relgroup
      ([adding tables](https://bucardo.org/Bucardo/cli/#adding-tables),
      [relgroup](https://bucardo.org/Bucardo/object_types/relgroup)).
-  4. `bucardo add sync` with `onetimecopy=1`
+  4. `bucardo add sync` with `onetimecopy=0`
      ([add sync](https://bucardo.org/Bucardo/cli/add_sync),
      [onetimecopy](https://bucardo.org/Bucardo/operations/onetimecopy)).
      Bucardo validates the sync one table at a time, then moves it to the
@@ -330,19 +347,22 @@ are in `sandbox/`.
   8. Wait until Bucardo runs the sync, and fail with the reason if it
      can't, for example because a database is unreachable.
 
-  On a restart, steps 2 to 5 are already done. Bucardo sets `onetimecopy`
-  back to 0 when the initial copy finishes, so a restart after that resumes
-  replicating changes and doesn't copy again. The watchdog (`watchdog.sh`)
-  is part of pg-migrate, not Bucardo: every minute it restarts the control
-  Postgres or Bucardo if either has stopped, and restarts Bucardo if it's
-  running without the sync. The button is enabled from Start sync until
-  cutover.
+  On a restart, steps 2 to 5 are already done. Bucardo never copies the
+  data: the sync has `onetimecopy=0`, and the script also sets it to 0 on a
+  sync that an older image configured. When Bucardo's own copy starts again,
+  it empties each table on Render with `DELETE`. The space of the deleted
+  rows stays in the table, and a load test ended with tables two to three
+  times their size. A restart only replays the changes that wait on Heroku.
+  The watchdog (`watchdog.sh`) is part of pg-migrate, not Bucardo: every
+  minute it restarts the control Postgres or Bucardo if either has stopped,
+  and restarts Bucardo if it's running without the sync. The button is
+  enabled from when Copy data starts the sync until cutover.
 - **Reset Render target** runs `reset_target.sh --confirm`. It stops the
   watchdog, runs `bucardo stop`
   ([stopping Bucardo](https://bucardo.org/Bucardo/cli/#stopping-bucardo)),
   truncates every migrated table on Render, and drops the indexes Build
   indexes created. Then it drops the `bucardo` schema on Render and the local
-  `bucardo` database, which holds all of Bucardo's configuration; Start sync
+  `bucardo` database, which holds all of Bucardo's configuration; Copy data
   creates it again. Bucardo's triggers on Heroku stay, so run Clean up Heroku
   if you aren't copying again soon. It refuses after cutover.
 - **Delete migration** removes the migration from the app: its stored
@@ -365,20 +385,26 @@ are in `sandbox/`.
   running without the sync, and the watchdog restarts Bucardo once both
   databases answer, which replicates them. **Restart Bucardo / watchdog**
   does the same right away.
+- **Copy data failed on a table.** The log names the table and gives the
+  error from `pg_dump` or `pg_restore`. Tables that weren't started yet were
+  skipped. Fix the cause, then run Copy data again. It empties Render's
+  tables with `TRUNCATE`, which gives their space back, and copies every
+  table again.
 - **Start sync failed with `deadlock detected`.** Images built before
   Start sync validated one table at a time added Bucardo's triggers to
   every table on Heroku in one transaction. An app transaction that wrote
   several of the same tables deadlocked with it, and Postgres cancelled one
   of the two. Start a new sandbox from a current image (Reset Render target
-  or a new migration), then rerun Start sync. A rerun in the old sandbox
+  or a new migration), then rerun Copy data. A rerun in the old sandbox
   needs writes to stop while it adds the triggers. See
   [future-work.md](future-work.md).
-- **Start sync failed with `too many connections for role`.** Heroku limits
+- **Copy data failed with `too many connections for role`.** Heroku limits
   connections per database user, and your app, pg-migrate and Bucardo
-  usually share that user. `heroku pg:info` shows the connections in use
-  and the limit. Free some, for example by lowering your app's pool size or
-  scaling down a process type that holds idle connections, then rerun Start
-  sync. Bucardo needs several connections of its own while it runs. See
+  usually share that user. Copy data uses `COPY_JOBS` connections plus one
+  for its snapshot, and Bucardo needs several of its own while it runs.
+  `heroku pg:info` shows the connections in use and the limit. Free some,
+  for example by lowering your app's pool size or scaling down a process
+  type that holds idle connections, then run Copy data again. See
   [future-work.md](future-work.md).
 - **The web app was redeployed mid-step.** Nothing to do: the job resumes
   and its log says so.

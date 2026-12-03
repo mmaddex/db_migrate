@@ -179,7 +179,7 @@ async def test_busy_confirm_cancel(database_url):
         assert (await c.post("/api/migrations/acme/actions/cutover", json={"confirm": "nope"})).status_code == 400
         assert (await c.post("/api/migrations/acme/actions/build_image", json={})).status_code == 404
         job = (await c.post("/api/migrations/acme/actions/schema", json={})).json()
-        r = await c.post("/api/migrations/acme/actions/start_sync", json={})
+        r = await c.post("/api/migrations/acme/actions/copy_data", json={})
         assert r.status_code == 409 and "Load schema" in r.json()["error"]
         # Read-only steps may run alongside.
         assert (await c.post("/api/migrations/acme/actions/diagnose", json={})).status_code == 202
@@ -529,7 +529,7 @@ async def _torn_down(c):
 async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
     """A sandbox that never started a sync can be torn down without the Heroku
     cleanup check (which needs a working database connection): Bucardo puts
-    nothing on Heroku before Start sync."""
+    nothing on Heroku before Copy data."""
     ops = FakeOps()
     ops.exec_handler = lambda sid, cmd: ExecResult(1, "", "cannot connect to Heroku") \
         if "cleanup_source.sh" in cmd else ExecResult(0, "", "")
@@ -541,8 +541,9 @@ async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
         await store.update_migration("acme", sandbox_id=sb["id"])
         assert (await c.get("/api/migrations/acme")).json()["sync_started"] is False
 
-        # A sync was started once: no forced teardown, from the API or the runbook.
-        job = await store.create_job(migration_id="acme", action="start_sync", label="Start sync", read_only=False)
+        # A copy was started once (it puts Bucardo's triggers on Heroku first):
+        # no forced teardown, from the API or the runbook.
+        job = await store.create_job(migration_id="acme", action="copy_data", label="Copy data", read_only=False)
         await store.finish_job(job["id"], "failed", 1)
         assert (await c.get("/api/migrations/acme")).json()["sync_started"] is True
         r = await c.post("/api/migrations/acme/actions/teardown", json={"confirm": "acme", "force": True})
@@ -555,7 +556,7 @@ async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
         assert ops.sandboxes[sb["id"]]["status"] == "running"
 
         # Never synced: forced teardown skips the check and terminates.
-        await store._exec("DELETE FROM jobs WHERE migration_id = 'acme' AND action = 'start_sync'")
+        await store._exec("DELETE FROM jobs WHERE migration_id = 'acme' AND action = 'copy_data'")
         r = await c.post("/api/migrations/acme/actions/teardown", json={"confirm": "acme", "force": True})
         assert r.status_code == 202
         await wait_for("teardown", lambda: _torn_down(c))
@@ -744,10 +745,10 @@ async def test_sandbox_stays_awake_while_bucardo_replicates(database_url):
         await create(c)
         sid = await _new_sandbox(app, ops)
 
-        # Start sync ran, but no status check saw its markers yet: the job
-        # history alone keeps the sandbox awake.
+        # Copy data ran and started the sync, but no status check saw its
+        # markers yet: the job history alone keeps the sandbox awake.
         markers["sync.started"] = "2026-01-01T00:00:00Z"
-        job = await store.create_job(migration_id="acme", action="start_sync", label="Start sync", read_only=False)
+        job = await store.create_job(migration_id="acme", action="copy_data", label="Copy data", read_only=False)
         await store.finish_job(job["id"], "succeeded", 0)
         ops.suspend(sid)  # e.g. the web app was down for longer than the idle timeout
         await wait_for("the sandbox to be woken", lambda: _is(c, "running"))
