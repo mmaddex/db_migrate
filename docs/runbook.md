@@ -306,6 +306,9 @@ are in `sandbox/`.
   4. `bucardo add sync` with `onetimecopy=1`
      ([add sync](https://bucardo.org/Bucardo/cli/add_sync),
      [onetimecopy](https://bucardo.org/Bucardo/operations/onetimecopy)).
+     Bucardo validates the sync one table at a time, then moves it to the
+     full relgroup, so that adding its triggers can't deadlock with the
+     app's writes. The comment in `start_sync.sh` says why.
   5. `bucardo add customcols` for tables with generated columns. The
      comment in `start_sync.sh` says why.
   6. `bucardo start` if Bucardo isn't running
@@ -351,13 +354,14 @@ are in `sandbox/`.
   running without the sync, and the watchdog restarts Bucardo once both
   databases answer, which replicates them. **Restart Bucardo / watchdog**
   does the same right away.
-- **Start sync failed with `deadlock detected`.** Bucardo adds its triggers
-  to every table on Heroku in one transaction, and an app transaction that
-  writes several of the same tables can deadlock with it. Postgres cancels
-  one of the two. If it cancelled Bucardo's, nothing was saved: rerun Start
-  sync. If it keeps happening, run it when writes are light. The app's own
-  transaction can be the one cancelled, so expect an error in the app's log
-  too. See [future-work.md](future-work.md).
+- **Start sync failed with `deadlock detected`.** Images built before
+  Start sync validated one table at a time added Bucardo's triggers to
+  every table on Heroku in one transaction. An app transaction that wrote
+  several of the same tables deadlocked with it, and Postgres cancelled one
+  of the two. Start a new sandbox from a current image (Reset Render target
+  or a new migration), then rerun Start sync. A rerun in the old sandbox
+  needs writes to stop while it adds the triggers. See
+  [future-work.md](future-work.md).
 - **Start sync failed with `too many connections for role`.** Heroku limits
   connections per database user, and your app, pg-migrate and Bucardo
   usually share that user. `heroku pg:info` shows the connections in use

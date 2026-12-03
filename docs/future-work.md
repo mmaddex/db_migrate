@@ -1,8 +1,9 @@
 # Future work: Start sync under live traffic, as a Render Workflow
 
-Not built yet. This note records two ways **Start sync** failed in a load-test
-rehearsal, why, and a proposal to fix both with a
-[Render Workflow](https://render.com/docs/workflows).
+This note records two ways **Start sync** failed in a load-test rehearsal and
+why. The deadlock is fixed: `start_sync.sh` has Bucardo validate the sync one
+table at a time (see "2. The deadlock" below). The connection check and the
+[Render Workflow](https://render.com/docs/workflows) are not built yet.
 
 ## What happened
 
@@ -79,24 +80,40 @@ use (pg-load: 15 idle; psql: 3). Bucardo needs about 5. Lower your app's pool
 or wait for idle connections to close." Preflight could run the same check,
 as a warning, much earlier.
 
-### 2. Retry `bucardo add sync` on a deadlock
+### 2. The deadlock (done: one table per validation)
 
-Retry only on SQLSTATE `40P01` (`deadlock detected`), with exponential
-backoff and jitter, for example 5 tries from 2 seconds to 30 seconds. Fail at
-once on anything else. Each retry is safe, because a cancelled validation
-leaves nothing behind. Log each retry so the step's log shows it.
+A retry on `deadlock detected` was the first idea. It doesn't work under
+steady writes. Validation locks the first table in name order (here
+`audit_events`) and keeps that lock to the end, and every "place order"
+transaction that reaches it waits there while it holds `orders`. So each
+retry is likely to deadlock the same way, and an app transaction can be the
+one Postgres cancels.
 
-A retry fixes pg-migrate's side only. To stop app transactions from failing
-too, validation would need to take its locks in a different way, for example
-one table per transaction with a short `lock_timeout`. That is a change to
-Bucardo itself. Until then, the runbook says to rerun Start sync, and to run
-it when writes are light if the deadlock comes back.
+Bucardo's `validate_sync` skips a trigger that already exists. `start_sync.sh`
+uses that, without changing Bucardo:
+
+1. It adds the sync on a stage relgroup (`<sync>_stage`) that holds one
+   table.
+2. For each table, it puts only that table in the stage relgroup and calls
+   `validate_sync`. Each table's triggers go in by a transaction of their
+   own, which holds a lock on no other app table, so it can't be part of a
+   deadlock. It still waits for the app's open transactions on that table,
+   and the app's writes to that table wait for it, for a moment.
+3. It moves the sync to the full relgroup and drops the stage relgroup.
+   That validation finds every trigger in place and takes no lock the app's
+   writes wait for. So does the one Bucardo runs when it starts.
+
+A rerun skips the tables that already have the sync's triggers and finishes
+the rest. Each validation logs in to both databases again, so on a schema
+with hundreds of tables this step takes minutes rather than seconds.
+`test/e2e.sh` runs Start sync while writers lock two tables in the opposite
+order to Bucardo's, and checks that Heroku records no deadlock.
 
 ### Why a Render Workflow
 
 Today every step is a job: the web app starts a script inside the sandbox
 (`job.sh`), follows its log, and saves progress in Postgres so a deploy can
-resume it. The retry and the check could go into `start_sync.sh` as they are.
+resume it. The connection check could go into `start_sync.sh` as it is.
 A Workflow is worth considering because it provides what the job code does by
 hand, and more:
 
@@ -113,7 +130,7 @@ A possible shape, one task per concern:
 | Task | Does | Retries |
 |---|---|---|
 | `check_connections(migration_id)` | The headroom check above. Returns the breakdown | None: a full limit needs a person |
-| `add_sync(migration_id)` | `bucardo add db`, `add all tables`, `add sync`, `add customcols` in the sandbox | On a deadlock only |
+| `add_sync(migration_id)` | `bucardo add db`, `add all tables`, `add sync` (one table per validation), `add customcols` in the sandbox | None |
 | `start_sync(migration_id)` | Runs the two above, then `bucardo start` and waits for the sync, as `start_sync.sh` does now | None |
 
 Bucardo still runs in the sandbox: it is a long-lived process with its own
@@ -125,9 +142,9 @@ web app's jobs do now. They don't run Bucardo themselves.
 - **Workflows are in beta**, and the SDK and API can change.
 - **Blueprints can't declare a Workflow yet.** It would be created in the
   Dashboard, unlike the rest of pg-migrate (`render.yaml`).
-- **A task retries on any exception.** `add_sync` must raise only for a
-  deadlock, and return a failure for anything else, or a wrong password
-  would be retried too.
+- **A task retries on any exception.** A task that should retry only some
+  failures must return the others as a failure instead of raising, or a
+  wrong password would be retried too.
 - **Secrets.** Pass the migration's id, not its connection strings: a run's
   arguments are stored with the run. The task then needs the state
   database's URL and `APP_SECRET_KEY` to read the stored connection strings.

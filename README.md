@@ -458,9 +458,9 @@ all of these.
 - Rows added to an extension's own tables are not migrated. Preflight warns
   about custom SRIDs in PostGIS's `spatial_ref_sys`, with SQL that adds them
   on Render, but not about other extensions' tables.
-- Start sync can fail under heavy write traffic: with a deadlock while
-  Bucardo adds its triggers, or with `too many connections for role` when
-  the app leaves Bucardo no connections. Rerun it once the cause is gone
+- Start sync can fail with `too many connections for role` when the app
+  leaves Bucardo no connections. Rerun it once the cause is gone
   (docs/runbook.md, "If something goes wrong").
-  [docs/future-work.md](docs/future-work.md) proposes a retry on deadlocks
-  and a connection check before Bucardo starts, as a Render Workflow.
+  [docs/future-work.md](docs/future-work.md) proposes a connection check
+  before Bucardo starts. Start sync doesn't deadlock with the app's writes:
+  Bucardo adds its triggers one table at a time.

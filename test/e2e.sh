@@ -69,6 +69,7 @@ migrated_tables_q="SELECT * FROM pg_tables t WHERE schemaname IN ('public','bill
 cleanup() {
   rc=$?
   [ -n "${WRITER_PID:-}" ] && kill "$WRITER_PID" 2>/dev/null || true
+  [ "${#LOCK_ORDER_PIDS[@]}" -gt 0 ] && kill "${LOCK_ORDER_PIDS[@]}" 2>/dev/null || true
   if [ "${KEEP:-0}" != 1 ]; then "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; fi
   [ $rc -eq 0 ] && printf '\n\033[32mE2E PASSED in %ss\033[0m\n' "$(( $(date +%s) - START ))"
   exit $rc
@@ -116,6 +117,33 @@ start_writer() {
   WRITER_PID=$!
 }
 stop_writer() { kill "$WRITER_PID" 2>/dev/null || true; wait "$WRITER_PID" 2>/dev/null || true; WRITER_PID=; }
+
+# Writers that lock tables in the opposite order to Bucardo's validation:
+# each updates public.settings (last in Bucardo's name order), holds it for
+# half a second, then writes public.events (earlier). A validation that adds
+# triggers to every table in one transaction deadlocks with them: it holds
+# events while it waits for settings, and a writer holds settings while it
+# waits for events. Each psql runs 10 rounds, so one still running when the
+# writers stop ends within 5 seconds.
+LOCK_ORDER_SQL="DO \$\$ BEGIN FOR i IN 1..10 LOOP
+  UPDATE public.settings SET value = value WHERE name = 'setting_' || (1 + floor(random() * 50))::int;
+  PERFORM pg_sleep(0.5);
+  INSERT INTO public.events (kind) VALUES ('noise');
+  COMMIT;
+END LOOP; END \$\$;"
+LOCK_ORDER_PIDS=()
+start_lock_order_writers() {
+  local _
+  for _ in 1 2 3 4; do
+    ( while :; do src -c "$LOCK_ORDER_SQL" >/dev/null 2>&1 || true; done ) &
+    LOCK_ORDER_PIDS+=($!)
+  done
+}
+stop_lock_order_writers() {
+  kill "${LOCK_ORDER_PIDS[@]}" 2>/dev/null || true; wait "${LOCK_ORDER_PIDS[@]}" 2>/dev/null || true; LOCK_ORDER_PIDS=()
+  sleep 6
+}
+src_deadlocks() { src -c "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()"; }
 
 # ----------------------------------------------------------------- start
 step "build image and start harness (source PG $SOURCE_PG_MAJOR, target PG $TARGET_PG_MAJOR, user $MIGRATOR_USER, superuser $E2E_SUPERUSER)"
@@ -366,9 +394,19 @@ if [ "$E2E_SUPERUSER" = yes ]; then
 fi
 
 # ---------------------------------------------------------- first sync run
-step "start_sync.sh with writes running; wait for the copy"
+step "start_sync.sh with writes running, some locking tables in the opposite order to Bucardo; wait for the copy"
 start_writer
+start_lock_order_writers
+sleep 2
+deadlocks_before="$(src_deadlocks)"
 mig /opt/migrate/start_sync.sh
+stop_lock_order_writers
+[ "$(src_deadlocks)" = "$deadlocks_before" ] || fail "$(( $(src_deadlocks) - deadlocks_before )) deadlock(s) on the source during start_sync"
+mig grep -q 'Bucardo adds its triggers on Heroku one table at a time' /var/lib/migrate/logs/migrate.log || fail "start_sync didn't validate one table at a time"
+[ "$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "
+  SELECT s.herd || ' ' || (SELECT count(*) FROM bucardo.herd WHERE name = 'migrate_test_stage')
+  FROM bucardo.sync s WHERE s.name = 'migrate_test'")" = "migrate_test 0" ] || fail "sync isn't on its full relgroup, or the stage relgroup is left over"
+pass "Bucardo validated one table at a time: no deadlock with writers that lock tables in the other order"
 mig grep -q 'Bucardo already installed' /var/lib/migrate/logs/migrate.log || fail "the image's control database has no Bucardo"
 ! mig grep -q 'installing Bucardo' /var/lib/migrate/logs/migrate.log || fail "start_sync installed Bucardo, which the image already has"
 pass "Bucardo came installed with the image"

@@ -73,12 +73,76 @@ EOF
 fi
 
 # -------------------------------------------------------------------- sync
-if [ "$(ctl_count "SELECT count(*) FROM bucardo.sync WHERE name = $(q "$SYNC_NAME")")" = 1 ]; then
+# Bucardo validates a sync when it's added. On Heroku, validation adds
+# Bucardo's triggers to every table in the relgroup, in name order, in one
+# transaction. Each CREATE TRIGGER takes a SHARE ROW EXCLUSIVE lock and keeps
+# it until that transaction ends, and the app's INSERT, UPDATE and DELETE wait
+# for it. Under steady writes that deadlocks: Bucardo holds an early table
+# while it waits for a later one, and an app transaction holds the later one
+# while it waits for the early one. Postgres cancels one of the two.
+#
+# Validation skips a trigger that already exists. So the sync starts on a
+# stage relgroup that holds one table at a time, and Bucardo validates each
+# table in a transaction of its own: it waits for at most one of the app's
+# tables and holds no other, so it can't deadlock with the app. The sync then
+# moves to the full relgroup. That validation finds every trigger in place
+# and takes no lock that the app's writes wait for.
+STAGE="${SYNC_NAME}_stage"
+# SQL in the control database, in one transaction. Bucardo's functions name
+# its tables without the schema, as the bucardo role's search_path allows.
+ctl() { { psql_ctl -c "SET search_path = bucardo, public; $1" </dev/null >/dev/null; } 2>&1 | redact >&2; }
+stage_sql() {
+  printf 'DELETE FROM bucardo.herdmap WHERE herd = %s; INSERT INTO bucardo.herdmap (herd, goat) VALUES (%s, %s);' \
+    "$(q "$STAGE")" "$(q "$STAGE")" "$1"
+}
+sync_herd="$(ctl_count "SELECT herd FROM bucardo.sync WHERE name = $(q "$SYNC_NAME")")"
+if [ "$sync_herd" = "$SYNC_NAME" ]; then
   log "sync $SYNC_NAME already configured"
 else
-  log "adding sync $SYNC_NAME (heroku:source -> render:target, onetimecopy=1)"
-  bucardo_cli add sync "$SYNC_NAME" relgroup="$SYNC_NAME" dbs=heroku:source,render:target onetimecopy=1 2>&1 | redact >&2 \
-    || die "bucardo add sync failed"
+  # Bucardo's goat id and schema.table of each table, in Bucardo's order.
+  goats="$(ctl_count "
+    SELECT g.id, g.schemaname || '.' || g.tablename
+    FROM bucardo.herdmap h JOIN bucardo.goat g ON g.id = h.goat
+    WHERE h.herd = $(q "$SYNC_NAME") ORDER BY g.schemaname, g.tablename")"
+  n_goats="$(printf '%s\n' "$goats" | grep -c . || true)"
+  [ "$n_goats" -gt 0 ] || die "relgroup $SYNC_NAME has no tables"
+  if [ -z "$sync_herd" ]; then
+    ctl "INSERT INTO bucardo.herd (name, about) VALUES ($(q "$STAGE"), 'pg-migrate: one table at a time, for validation')
+         ON CONFLICT (name) DO NOTHING; $(stage_sql "${goats%%$'\t'*}")" \
+      || die "could not create relgroup $STAGE"
+    log "adding sync $SYNC_NAME (heroku:source -> render:target, onetimecopy=1)"
+    bucardo_cli add sync "$SYNC_NAME" relgroup="$STAGE" dbs=heroku:source,render:target onetimecopy=1 2>&1 | redact >&2 \
+      || die "bucardo add sync failed"
+  fi
+  # The tables that already have the sync's triggers, from the run above or
+  # an earlier one: the kick trigger is the last of the three Bucardo adds in
+  # a table's transaction. Bucardo 5.6.0 names it after the sync, and picks
+  # a random name for a sync name over 62 characters; then none is skipped.
+  kick=""
+  if [ "${#SYNC_NAME}" -le 48 ]; then kick="bucardo_kick_$SYNC_NAME"; elif [ "${#SYNC_NAME}" -le 62 ]; then kick="bkick_$SYNC_NAME"; fi
+  have_triggers="$(psql_src -c "
+    SELECT n.nspname || '.' || c.relname
+    FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE t.tgname = $(q "$kick")" </dev/null)" || die "could not list Bucardo's triggers on Heroku"
+  log "Bucardo adds its triggers on Heroku one table at a time, so they can't deadlock with the app's writes"
+  i=0
+  while IFS=$'\t' read -r goat table; do
+    [ -n "$goat" ] || continue
+    i=$((i + 1))
+    if [ -n "$kick" ] && grep -Fxq -- "$table" <<<"$have_triggers"; then
+      log "($i/$n_goats) $table already has Bucardo's triggers"
+      continue
+    fi
+    log "($i/$n_goats) validating $table"
+    ctl "$(stage_sql "$goat") SELECT bucardo.validate_sync($(q "$SYNC_NAME"));" \
+      || die "Bucardo could not validate $table"
+  done <<EOF
+$goats
+EOF
+  log "moving sync $SYNC_NAME to relgroup $SYNC_NAME; every table has Bucardo's triggers, so this validation takes no lock the app waits for"
+  ctl "UPDATE bucardo.sync SET herd = $(q "$SYNC_NAME") WHERE name = $(q "$SYNC_NAME");
+       DELETE FROM bucardo.herd WHERE name = $(q "$STAGE");" \
+    || die "Bucardo could not validate sync $SYNC_NAME"
 fi
 
 # --------------------------------------------------------- generated columns
