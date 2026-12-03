@@ -48,6 +48,22 @@ else
     s="$(printf '%s' "$s" | tr -d '[:space:]')"
     [ -n "$s" ] && schema_args+=(-n "$s")
   done
+  # Leave out the tables extensions own (migrated_tables_where), such as
+  # PostGIS's spatial_ref_sys. Bucardo's -T matches the bare table name in
+  # every schema: should an app table in $SCHEMAS share one, the count check
+  # below stops here.
+  while IFS=$'\t' read -r t relname; do
+    [ -n "$t" ] || continue
+    log "leaving out $t: an extension owns it, and Render has its own from Load schema"
+    schema_args+=(-T "$relname")
+  done <<EOF
+$(psql_src -c "
+  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.relname
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+    AND NOT ($(migrated_tables_where))
+  ORDER BY 1")
+EOF
   bucardo_cli add all tables db=heroku relgroup="$SYNC_NAME" "${schema_args[@]}" 2>&1 | redact >&2 \
     || die "bucardo add all tables failed"
   n_rel="$(ctl_count "SELECT count(*) FROM bucardo.herdmap WHERE herd = $(q "$SYNC_NAME")")"
@@ -89,7 +105,7 @@ $(psql_src -c "
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
-  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+  WHERE $(migrated_tables_where)
     AND EXISTS (SELECT 1 FROM pg_attribute g
                 WHERE g.attrelid = c.oid AND g.attgenerated <> '' AND NOT g.attisdropped)
   GROUP BY 1 ORDER BY 1")

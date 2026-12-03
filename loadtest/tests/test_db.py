@@ -14,9 +14,11 @@ from pathlib import Path
 
 import psycopg
 import pytest
+from psycopg.conninfo import make_conninfo
 
 from pgload.gen import COLUMNS
 from pgload.queries import ALL
+from pgload.seeding import CUSTOM_SRIDS
 from pgload.targets import Target
 from pgload.validate import Validator
 
@@ -67,6 +69,26 @@ def test_same_rows_under_both_collations(seeded):
                          "AND relnamespace = 'public'::regnamespace AND NOT EXISTS "
                          "(SELECT 1 FROM pg_index i WHERE i.indrelid = t.oid)").fetchone()[0]
         assert none == ["audit_events", "courier_pings", "page_views"]
+
+
+def test_custom_srids_are_what_pg_migrate_warns_about(seeded):
+    """The seed adds SRIDs PostGIS doesn't ship. pg-migrate's preflight finds
+    them with the filter PostGIS registers for spatial_ref_sys, as here, and
+    warns that Render lacks them."""
+    with psycopg.connect(seeded["heroku"]) as c:
+        table, where = c.execute(
+            "SELECT format('%I.spatial_ref_sys', n.nspname), e.extcondition[array_position(e.extconfig, t.oid)] "
+            "FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+            "JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = 'spatial_ref_sys' "
+            "WHERE e.extname = 'postgis'").fetchone()
+        assert where
+        custom = [r[0] for r in c.execute(f"SELECT srid FROM {table} {where} ORDER BY srid").fetchall()]
+        assert custom == [s[0] for s in CUSTOM_SRIDS] == [910001, 910002]
+        # Real coordinate systems: each grid's origin is its city.
+        for srid, lon, lat in ((910001, -46.633, -23.55), (910002, 8.541, 47.376)):
+            x, y = c.execute("SELECT ST_X(p), ST_Y(p) FROM ST_Transform(ST_SetSRID(ST_MakePoint(%s, %s), 4326), %s) p",
+                             [lon, lat, srid]).fetchone()
+            assert abs(x) < 1 and abs(y) < 1, (srid, x, y)
 
 
 def test_resume_changes_nothing(seeded):
@@ -143,6 +165,28 @@ def test_every_run_starts_from_an_empty_database():
         assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'bucardo_delta'").fetchone()[0] == 0
         assert c.execute("SELECT array_agg(extname ORDER BY extname) FROM pg_extension").fetchone()[0] == exts
     assert checksums(u) == before  # same seed, same rows
+
+
+def test_seeds_without_custom_srids_when_the_role_cant_add_them():
+    """On Heroku the platform's superuser installs PostGIS and may own
+    spatial_ref_sys. A role that can't write it seeds everything else."""
+    u = fresh_db("lt_role")
+    with psycopg.connect(ADMIN, autocommit=True) as c:
+        c.execute("DROP ROLE IF EXISTS lt_app")
+        c.execute("CREATE ROLE lt_app LOGIN PASSWORD 'lt-pass'")
+        c.execute("ALTER DATABASE lt_role OWNER TO lt_app")
+    with psycopg.connect(u, autocommit=True) as c:
+        c.execute("CREATE EXTENSION hstore")
+        c.execute("CREATE EXTENSION postgis")
+        c.execute("ALTER SCHEMA public OWNER TO lt_app")
+    app = make_conninfo(u, user="lt_app", password="lt-pass")
+    r = subprocess.run([sys.executable, str(SEED), "--url", app, "--size", "5MB", "--workers", "2"],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "custom SRIDs 910001, 910002: not added (permission denied for table spatial_ref_sys)" in r.stdout
+    with psycopg.connect(u) as c:
+        assert c.execute("SELECT count(*) FROM spatial_ref_sys WHERE srid >= 910001").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM users").fetchone()[0] > 0
 
 
 def test_clearing_refuses_while_another_seed_is_connected():

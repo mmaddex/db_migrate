@@ -16,7 +16,9 @@
 # preflight must create nothing.
 #
 # Flow: preflight (blocked by missing grant, then by tables without a key
-# Bucardo can use) -> keys.sh add -> preflight passes -> schema -> start_sync
+# Bucardo can use; PostGIS's spatial_ref_sys, which the app role can't put
+# triggers on, left out, and the SQL it shows for its custom SRID run on
+# Render) -> keys.sh add -> preflight passes -> schema -> start_sync
 # -> copy -> reset_target -> start_sync again -> copy -> build_indexes
 # (detached job) -> watchdog restart test -> Render outage while Bucardo
 # starts, healed by start_sync, then by the watchdog -> writes during replication ->
@@ -58,6 +60,11 @@ if [ "$E2E_SUPERUSER" = yes ]; then dst() { dst_as migration_super_user super-pa
 admin_dst() { "${COMPOSE[@]}" exec -T target psql -X -q -v ON_ERROR_STOP=1 -At -U postgres -d app "$@"; }
 admin_nogrant() { "${COMPOSE[@]}" exec -T target-nogrant psql -X -q -v ON_ERROR_STOP=1 -At -U postgres -d app "$@"; }
 super_role_q="SELECT coalesce(string_agg(rolsuper::text || ' ' || rolpassword, ','), 'none') FROM pg_authid WHERE rolname = 'migration_super_user'"
+# The migrated tables: pg_tables rows that no extension owns. PostGIS's
+# spatial_ref_sys (test/extensions) belongs to the superuser that created it.
+migrated_tables_q="SELECT * FROM pg_tables t WHERE schemaname IN ('public','billing') AND NOT EXISTS (
+  SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'e'
+    AND d.objid = format('%I.%I', t.schemaname, t.tablename)::regclass)"
 
 cleanup() {
   rc=$?
@@ -176,6 +183,7 @@ grep -q 'INFO:.*adding the replication keys needs up to about [0-9.]* [kMG]B of 
 pass "blocked on public.audit_log and public.settings; customer_tags keyed by its unique index"
 grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$out" && fail "preflight output leaked a password"
 pass "no secrets in output"
+blocked_out="$out"
 plan="$(mig cat /var/lib/migrate/artifacts/keys/plan.json)"
 [ "$(jq -r '[.tables[].table] | join(",")' <<<"$plan")" = "public.audit_log,public.settings" ] || fail "plan.json tables"
 sha="$(jq -r .add_sha <<<"$plan")"
@@ -193,6 +201,34 @@ out="$(mig env KEYS_DISK_WARN_PERCENT=5% /opt/migrate/keys.sh plan 2>&1)"; rc=$?
 set -e
 [ $rc -ne 0 ] && grep -q "KEYS_DISK_WARN_PERCENT must be a percentage like 5 or 2.5" <<<"$out" || { echo "$out"; fail "keys.sh accepted KEYS_DISK_WARN_PERCENT=5%"; }
 pass "KEYS_DISK_WARN_PERCENT=0 turns the free disk estimate into a warning; 5% is refused"
+
+step "PostGIS's spatial_ref_sys: left out of the migration; preflight offers SQL for its custom SRID"
+# The stand-in (test/extensions) lives in public, and the platform's superuser
+# owns it: the app role can't put Bucardo's triggers on it.
+[ "$(src -c "SELECT has_table_privilege('public.spatial_ref_sys', 'TRIGGER')")" = f ] || fail "the app role can put triggers on spatial_ref_sys"
+grep -q 'cannot create triggers' <<<"$blocked_out" && { echo "$blocked_out"; fail "preflight blocks on a table an extension owns"; }
+grep -q 'INFO: *not replicated, because an extension owns them and Load schema.s CREATE EXTENSION creates them on Render: public.spatial_ref_sys (postgis)$' <<<"$blocked_out" \
+  || { echo "$blocked_out"; fail "expected preflight to say spatial_ref_sys isn't replicated"; }
+grep -q "WARN: *Heroku's public.spatial_ref_sys has 1 custom SRID(s) that didn't come with PostGIS, and Render lacks them: 910001\. " <<<"$blocked_out" \
+  || { echo "$blocked_out"; fail "expected a warning about custom SRID 910001"; }
+srid_sql="$(grep -o "WARN: *Heroku's public.spatial_ref_sys .*" <<<"$blocked_out" | grep -o '`[^`]*`' | tr -d '`')"
+[[ "$srid_sql" == 'CREATE SCHEMA IF NOT EXISTS "public"; CREATE EXTENSION IF NOT EXISTS "postgis" WITH SCHEMA "public"; INSERT INTO public.spatial_ref_sys '* ]] \
+  || fail "unexpected SQL for the custom SRID: $srid_sql"
+# The app role may create the stand-in (it's trusted), but what its script
+# creates belongs to the bootstrap superuser, so the INSERT is refused, all of
+# it rolls back, and the warning says to ask Render support. admin_dst stands
+# in for Render support.
+# (On a PG 14 target the grant makes migrator a superuser; see target/01_setup.sh.)
+if [ "$(admin_dst -c "SELECT rolsuper FROM pg_roles WHERE rolname = 'migrator'")" = f ]; then
+  set +e; err="$(app_dst -c "$srid_sql" 2>&1)"; set -e
+  grep -q 'permission denied for table spatial_ref_sys' <<<"$err" || fail "the app role's attempt at the custom SRID SQL: $err"
+  [ "$(admin_dst -c "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'")" = 0 ] || fail "the refused SQL left PostGIS on Render"
+fi
+admin_dst -c "$srid_sql" >/dev/null
+admin_dst -c "$srid_sql" >/dev/null || fail "the custom SRID SQL can't run twice"
+[ "$(admin_dst -c "SELECT auth_name || ' ' || srtext FROM public.spatial_ref_sys WHERE srid = 910001")" = "pgm LOCAL_CS[\"pg-migrate's test grid\"]" ] \
+  || fail "the custom SRID on Render: $(admin_dst -c "SELECT * FROM public.spatial_ref_sys WHERE srid = 910001")"
+pass "no trigger blocker; ran the SQL preflight showed, which added SRID 910001 on Render"
 
 step "keys.sh add puts a replication key on each, without locking the tables"
 set +e
@@ -251,6 +287,10 @@ grep -q 'INFO: *Load schema installs these extensions on Render: .*\bseg, .*pgm_
 grep -q 'INFO: *Load schema installs these extensions on Render: .*pgm_heroku_only' <<<"$out" \
   && { echo "$out"; fail "preflight says Load schema installs pgm_heroku_only"; }
 pass "warns that Load schema skips pgm_heroku_only, which nothing uses; seg comes before pgm_needs_seg"
+grep -q 'WARN:.*custom SRID' <<<"$out" && { echo "$out"; fail "preflight still warns about the custom SRID"; }
+grep -q "INFO: *Render has the custom SRIDs in Heroku's public.spatial_ref_sys: 910001$" <<<"$out" \
+  || { echo "$out"; fail "expected preflight to find the custom SRID on Render"; }
+pass "no custom SRID warning once Render has it"
 # pg_dump of the target's major, or the source's when the target is older.
 want_dump=$(( TARGET_PG_MAJOR > SOURCE_PG_MAJOR ? TARGET_PG_MAJOR : SOURCE_PG_MAJOR ))
 grep -q "INFO:    schema.sh will dump with pg_dump $want_dump\$" <<<"$out" || { echo "$out"; fail "expected pg_dump $want_dump"; }
@@ -290,7 +330,7 @@ mig grep -q "^-- skipped: pgm_heroku_only isn't available on Render, and nothing
   /var/lib/migrate/artifacts/schema/extensions.sql || fail "extensions.sql doesn't note pgm_heroku_only"
 [ "$(dst -c "SELECT count(*) FROM pg_extension WHERE extname = 'pgm_heroku_only'")" = 0 ] || fail "pgm_heroku_only exists on Render"
 pass "skipped pgm_heroku_only with a warning; created seg, then pgm_needs_seg, which requires it"
-owners="$(dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname IN ('public','billing')")"
+owners="$(dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM ($migrated_tables_q) t")"
 [ "$owners" = "$STEP_ROLE" ] || fail "tables belong to $owners after schema.sh, not $STEP_ROLE"
 pass "tables belong to $STEP_ROLE, the role the steps log in as"
 mig /opt/migrate/schema.sh >/dev/null 2>&1 || fail "schema.sh is not idempotent"
@@ -334,6 +374,11 @@ mig grep -q 'Bucardo already installed' /var/lib/migrate/logs/migrate.log || fai
 pass "Bucardo came installed with the image"
 wait_phase copied 300
 [ "$(src -c "SELECT count(*) FROM pg_namespace WHERE nspname = 'bucardo'")" = 1 ] || fail "bucardo schema missing on source"
+[ "$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "SELECT count(*) FROM bucardo.goat WHERE tablename = 'spatial_ref_sys'")" = 0 ] \
+  || fail "Bucardo replicates spatial_ref_sys, which PostGIS owns"
+[ "$(src -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.spatial_ref_sys'::regclass")" = 0 ] || fail "Bucardo put triggers on spatial_ref_sys"
+mig grep -q 'leaving out public.spatial_ref_sys: an extension owns it' /var/lib/migrate/logs/migrate.log || fail "start_sync didn't say it left out spatial_ref_sys"
+pass "Bucardo left out public.spatial_ref_sys"
 
 step "reset_target.sh returns Render to the post-schema state"
 stop_writer
@@ -341,6 +386,8 @@ set +e; mig /opt/migrate/reset_target.sh >/dev/null 2>&1; rc=$?; set -e
 [ $rc -ne 0 ] || fail "reset_target ran without --confirm"
 mig /opt/migrate/reset_target.sh --confirm
 [ "$(dst -c "SELECT count(*) FROM public.orders")" = 0 ] || fail "target not truncated"
+[ "$(dst -c "SELECT string_agg(srid::text, ',' ORDER BY srid) FROM public.spatial_ref_sys")" = 3857,4326,910001 ] \
+  || fail "reset_target changed PostGIS's spatial_ref_sys"
 [ "$(mig /opt/migrate/status.sh --json | jq -r .phase)" = schema-loaded ] || fail "phase after reset"
 mig /opt/migrate/status.sh --json | jq -e '.processes.bucardo == false and .processes.watchdog == false' >/dev/null || fail "Bucardo or watchdog still running after reset"
 pass "target empty, Bucardo stopped, local config cleared"
@@ -559,8 +606,11 @@ if [ "$E2E_SUPERUSER" = yes ]; then
 fi
 
 step "everything the migration created on Render belongs to the app role"
+# Not PostGIS's spatial_ref_sys and its index: the extension made them.
 q="SELECT string_agg(DISTINCT pg_get_userbyid(c.relowner), ',') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-   WHERE n.nspname IN ('public','billing','heroku_ext')"
+   WHERE n.nspname IN ('public','billing','heroku_ext')
+     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'e'
+                     AND d.objid IN (c.oid, (SELECT indrelid FROM pg_index WHERE indexrelid = c.oid)))"
 [ "$(dst -c "$q")" = migrator ] || fail "relations on Render belong to $(dst -c "$q")"
 q="SELECT string_agg(DISTINCT pg_get_userbyid(nspowner), ',') FROM pg_namespace WHERE nspname IN ('billing','heroku_ext')"
 [ "$(dst -c "$q")" = migrator ] || fail "schemas on Render belong to $(dst -c "$q")"
@@ -642,7 +692,7 @@ if [ "$E2E_SUPERUSER" = yes ]; then
   mig /opt/migrate/remove_superuser.sh --confirm 2>&1 | tee "${TMPDIR:-/tmp}/pgm-super.txt"
   grep -qF 'removed migration_super_user from Render' "${TMPDIR:-/tmp}/pgm-super.txt" || fail "remove_superuser.sh did not finish"
   [ "$(admin_dst -c "$super_role_q")" = none ] || fail "migration_super_user is still on the target"
-  owners="$(admin_dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM pg_tables WHERE schemaname IN ('public','billing')")"
+  owners="$(admin_dst -c "SELECT string_agg(DISTINCT tableowner, ',') FROM ($migrated_tables_q) t")"
   [ "$owners" = migrator ] || fail "tables belong to $owners after removing the superuser, not migrator"
   app_dst -c "UPDATE public.orders SET status = 'shipped' WHERE id = (SELECT min(id) FROM public.orders)" \
     || fail "writes on Render failed after removing the superuser"

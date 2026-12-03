@@ -5,7 +5,8 @@ is the complex version, for rehearsing a full pg-migrate cutover under load:
 
 - **A schema** (`sql/`): 17 tables in a delivery-marketplace shape, foreign
   keys, 67 indexes of every common kind, `hstore` and `postgis` columns, text
-  built to make collations disagree, and three tables with no index at all.
+  built to make collations disagree, three tables with no index at all, and
+  two custom SRIDs that pg-migrate doesn't copy.
 - **A generator** (`seed.py`): fills the schema with fuzzed rows in Python, to
   any size from a few MB to 500 GB and beyond. Deterministic, parallel,
   resumable, and able to run on several machines at once.
@@ -41,6 +42,13 @@ Plus a view over a five-way join (`order_overview`) and a small materialized
 view (`region_store_stats`) that pg-migrate's cutover refreshes. Nothing in
 the views calls an extension function, so they load on Render whether
 `hstore` and `postgis` live in `heroku_ext` (Heroku) or `public` (Render).
+
+The seed also adds two coordinate systems that PostGIS doesn't ship to
+PostGIS's `spatial_ref_sys`: local metric grids centred on São Paulo (SRID
+910001) and Zürich (910002). `spatial_ref_sys` belongs to PostGIS, so
+pg-migrate doesn't copy it, and its preflight warns that Render lacks the two
+SRIDs. If the database user can't write `spatial_ref_sys` (the platform's
+superuser may own it), the seed says so and continues without them.
 
 ## Seeding
 
@@ -82,8 +90,8 @@ total               2,734,807,314     500.0 GB
 What it does, in four phases (`--phase` runs one):
 
 1. **schema**: clears the database (above), creates `hstore` and `postgis`
-   where the platform puts them, then the tables, and stores the plan in
-   `loadtest_meta`. `--resume` skips this phase.
+   where the platform puts them, adds the custom SRIDs, then the tables, and
+   stores the plan in `loadtest_meta`. `--resume` skips this phase.
 2. **load**: `--workers` processes (default: one per CPU) generate rows and
    stream them with `COPY`. Work is split into chunks of about 100,000 rows;
    each chunk commits in one transaction together with its row in
@@ -171,9 +179,11 @@ changes nothing on Heroku, on Render or in pg-migrate.
 
 1. In the Render Dashboard, click **New > Blueprint**, pick this repo, and set
    **Blueprint Path** to `loadtest/render.yaml`. This Blueprint is separate
-   from the one at the repo root and creates one web service, `pg-loadtest`,
-   in Virginia (change `region` in `loadtest/render.yaml` to match your
-   databases).
+   from the one at the repo root. It creates a web service, `pg-loadtest`,
+   and a small database, `pg-loadtest-history`, where the app keeps its
+   timeline ([Timeline and history](#timeline-and-history)). Both are in
+   Virginia: change `region` in `loadtest/render.yaml` to match your
+   databases.
 2. Render asks for three values:
    - `AUTH_ISSUER`: the issuer of your sign-in tokens, as for pg-migrate. The
      root README's Access section lists the other `AUTH_*` settings.
@@ -210,10 +220,13 @@ All are environment variables, read once when the app starts.
 | `RENDER_DATABASE_URL` | | The Render database (the migration's target). Use the user in pg-migrate's Render database URL |
 | `LOADTEST_TARGET` | `heroku` | `heroku` or `render`: which database is active when the app **starts**. See below |
 | `LOADTEST_MAX_RPS` | `2000` | Top of the rate dial |
-| `LOADTEST_CONCURRENCY` | `32` (`48` in the Blueprint) | Requests in flight, and pool size, per database. Needs about rate × latency |
+| `LOADTEST_CONCURRENCY` | `32` (`48` in the Blueprint) | Requests in flight, and load pool size, per database. Needs about rate × latency. Capped under the database user's connection limit: see [Connections](#connections) |
+| `LOADTEST_CONN_HEADROOM` | `10` | Connections the load pool leaves free under the user's limit, for pg-migrate, Bucardo and anything else that logs in as the same user |
 | `LOADTEST_STATEMENT_TIMEOUT_MS` | `5000` | `statement_timeout` for load queries |
 | `LOADTEST_STATS_INTERVAL` | `5` | Seconds between Postgres readouts |
 | `LOADTEST_SCHEMA` | `public` | Where the load-test tables are |
+| `LOADTEST_HISTORY_URL` | | A database of its own where the app keeps its timeline. Set by the Blueprint. Without it, a restart loses the timeline. Never Heroku's or Render's database |
+| `LOADTEST_HISTORY_DAYS` | `30` | Days of timeline kept. `0` keeps everything |
 | `AUTH_ISSUER` | | Required, unless `PGM_DEV=1` locally |
 | `PGM_DEV` | | `1` turns sign-in off. Ignored on Render |
 
@@ -222,9 +235,10 @@ then greyed out, and the app uses the other one.
 
 **`LOADTEST_TARGET` only picks the starting database.** The app reads it once,
 at startup. After that, the buttons in the app decide, and the setting is not
-read again. The app keeps the rate, the active database and the timeline in
-memory, so after every restart or deploy it comes back with the rate at 0, the
-database `LOADTEST_TARGET` names active, and an empty timeline.
+read again. The app keeps the rate and the active database in memory, so after
+every restart or deploy it comes back with the rate at 0 and the database
+`LOADTEST_TARGET` names active. The timeline survives when
+`LOADTEST_HISTORY_URL` is set ([Timeline and history](#timeline-and-history)).
 
 - For a rehearsal, leave it unset. The load starts on Heroku, where your app's
   traffic is before cutover.
@@ -232,7 +246,7 @@ database `LOADTEST_TARGET` names active, and an empty timeline.
   deploy then starts on Render instead of putting the load back on Heroku.
 - Don't change it to switch databases during a rehearsal. A changed
   environment variable takes effect only after a deploy, and the deploy resets
-  the rate to 0 and clears the timeline. Use the buttons.
+  the rate to 0. Use the buttons.
 
 If it names a database whose URL isn't set, the app starts on the other one.
 
@@ -315,6 +329,31 @@ Each query shows its rate, p50/p95/p99 and its last error. Charts show
 throughput and latency with the active database shaded and your actions
 marked.
 
+### Connections
+
+Heroku limits connections per database user, and your app, pg-migrate and
+Bucardo can all log in as that same user. When the load test takes every
+connection it is allowed, Bucardo's next login fails with `too many
+connections for role`, and pg-migrate's **Start sync** fails with it. So the
+app keeps its load pool under the limit:
+
+- On each database, the app reads the user's limit: the role's `CONNECTION
+  LIMIT` if it has one, or else the server's `max_connections` less the slots
+  reserved for superusers.
+- The load pool's size is `LOADTEST_CONCURRENCY`, or the limit less 3 (the
+  app's Postgres readouts) less `LOADTEST_CONN_HEADROOM`, whichever is
+  smaller. On a role limited to 20, with the default headroom of 10, that is 7.
+- Requests beyond what the pool can hold are shed, not queued, so a capped
+  pool shows as shed requests and a lower achieved rate. The Shed tile then
+  says `(capped)`.
+- Idle connections close after 10 seconds, so lowering the rate gives them
+  back quickly.
+- The Postgres tab shows each database's limit and the pool size under
+  **Load pool**, and the app's log says when it caps the pool.
+
+If the cap is too low for your rate, ask Heroku about a higher limit, or
+lower `LOADTEST_CONN_HEADROOM` if nothing else logs in as the same user.
+
 ### Postgres
 
 Both databases side by side, every few seconds, on a separate small pool:
@@ -324,6 +363,65 @@ written, lock waits, the oldest open transaction, Bucardo's queued changes,
 newest ids on each side (how far Render is behind), per-table index and
 sequential scans, the busiest and never-used indexes, and the top statements
 from `pg_stat_statements` where it's installed.
+
+### Timeline and history
+
+The Timeline tab shows the whole test after the fact, so you can find when
+something happened and how performance changed around it.
+
+**What's kept.** With `LOADTEST_HISTORY_URL` set, the app writes the
+following to the schema `loadtest_history` in that database every 2 seconds:
+
+- Every event: switches, rate changes, write pauses and resumes, notes and
+  cutover marks, app starts and stops, and Postgres readouts failing and
+  recovering.
+- For each second with traffic: requests started, completed, failed and shed,
+  the target rate, and latencies.
+- For each query, database and minute: completed, failed, rows, latencies,
+  and errors by SQLSTATE with the last message.
+- Each database's Postgres readouts, every `LOADTEST_STATS_INTERVAL` seconds.
+
+Latencies are kept as histograms, so percentiles over any range are correct
+to within about 5%.
+
+**Restarts and deploys.** When the app starts, it loads the last 15 minutes
+of charts, the latest 500 events and the write-pause history back from the
+database. The timeline shows `app stopping` and `app started` where the
+restart happened. The rate still starts at 0, and `LOADTEST_TARGET` still
+picks the active database. If the history database is unreachable, the app
+runs anyway: rows wait in memory (up to 20,000 of each kind) and go out when
+it's back, and the Timeline tab says how many are waiting.
+
+**The Timeline tab:**
+
+- **Range**: 15 minutes, 1 hour, 6 hours, 24 hours, or all. The presets
+  refresh every 10 seconds. You can also type a start and end time, or drag
+  across any chart to zoom in. **Zoom out** doubles the range.
+- **Charts**: throughput, latency (p50, p95, p99), commits per second,
+  connections (all, and this app's), sessions waiting on locks, and
+  replication (the newest order id on Heroku minus the newest on Render).
+  Events are marked on every chart, and the throughput and latency charts
+  shade the active database.
+- **Events**: filter by kind or search the text. Click an event to see the
+  10 minutes around it.
+- **Write pauses**: each pause, how long it lasted, and which database writes
+  resumed on.
+- **Queries**: each query's rate, p50, p95, p99 and errors on each database
+  in the range, and the ratio of Render's p95 to Heroku's. Click a query to
+  chart its latency on both.
+- **Errors**: by query, database and SQLSTATE, with the last message.
+- **Downloads**: the range as JSON, the series as CSV, and the events as
+  CSV.
+
+Without `LOADTEST_HISTORY_URL`, the tab lists only the latest 500 events and
+the write pauses, from memory, and a restart clears them. The Traffic tab's
+charts still cover the last 15 minutes.
+
+**Size.** About 100 MB a day while traffic runs, indexes included; nothing
+while the app is idle. The Blueprint gives the database 5 GB, enough for
+the default 30 days. Rows older than `LOADTEST_HISTORY_DAYS` are deleted
+every hour. Two copies of the app running at once, as during a deploy, each
+write their own rows, and the charts add them up.
 
 ### Indexes and collation
 
@@ -373,6 +471,10 @@ which plays your production app's traffic.
    timeline with the **Add to timeline** box in the Cutover card.
    - Preflight blocks `page_views`, `courier_pings` and `audit_events`; the
      Replication keys step gives them a key while traffic keeps writing to them.
+   - Preflight warns that Render lacks the custom SRIDs 910001 and 910002, and
+     shows SQL that adds them. Run it on Render (if Render answers
+     `permission denied`, ask Render support to run it), then run preflight
+     again: the warning is gone.
    - Load schema, Start sync, Build indexes. On the Postgres tab, Bucardo's
      queue and the newest-ids table show replication keeping up.
    - Run the index checks (**Run checks** on the Indexes & collation tab) any
@@ -418,7 +520,8 @@ which plays your production app's traffic.
 | `pgload/seeding.py` | Schema, parallel load, indexes, finalize |
 | `pgload/web.py`, `engine.py`, `queries.py`, `targets.py` | The app, the load engine, the query mix, connection pools and parameters |
 | `pgload/pgstats.py`, `pgload/validate.py` | Postgres readouts; index and collation checks |
-| `render.yaml` | Blueprint for the app |
+| `pgload/history.py`, `pgload/hist.py` | The timeline kept in Postgres and read back; latency histograms |
+| `render.yaml` | Blueprint for the app and its history database |
 
 ## Tests
 
@@ -436,7 +539,8 @@ never read it, and it has nothing to do with `HEROKU_DATABASE_URL` or
 where the tests make their own databases, standing in for Heroku (en_US.UTF-8)
 and Render (C.UTF-8). **Never point it at a real database.** The tests drop
 and recreate the databases `lt_source`, `lt_target`, `lt_many`, `lt_one`,
-`lt_clear` and `lt_busy` on that server.
+`lt_clear`, `lt_busy`, `lt_history` and `lt_history_late`, and the role
+`lt_capped`, on that server.
 
 The server needs PostGIS and the en_US.UTF-8 and C.UTF-8 locales. The
 `postgis/postgis` image has all three, and CI uses it:
@@ -455,4 +559,6 @@ fresh run clears leftovers (including a fake Bucardo setup) but keeps the
 extensions, join one seed with two `--resume` processes and compare the
 result with a single run, run every query on both, and run the validator:
 with one side drifted the way live writes drift it, and with a corrupted
-index it must catch. CI runs them all.
+index it must catch. They also check that the load pool stays under a role's
+connection limit, that the timeline survives a restart, and that rows wait
+while the history database is down and arrive once it's up. CI runs them all.

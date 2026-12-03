@@ -168,6 +168,15 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      so make sure the app doesn't call a skipped extension. Preflight also
      warns when Render's version is older than Heroku's, or when Render
      already has the extension in another schema.
+   - **Extension tables.** A table an extension owns isn't migrated, even in
+     a migrated schema: `CREATE EXTENSION` fills Render's own copy. The
+     common one is PostGIS's `spatial_ref_sys`, which Heroku databases from
+     before `heroku_ext` have in `public`. The platform's superuser owns it,
+     so the Heroku role can't put Bucardo's triggers on it. Preflight lists
+     these tables. Rows someone added to one don't reach Render. For
+     PostGIS, preflight finds them with the filter PostGIS registers for
+     `spatial_ref_sys` and warns about each custom SRID Render lacks. The
+     warning includes SQL that adds them on Render.
    - **Replication keys.** A table needs a primary key, or a unique index
      without a predicate or expressions whose columns hold no NULLs. For the
      others, `keys.sh` writes SQL that adds a surrogate key without locking
@@ -407,6 +416,13 @@ all of these.
 - **Invalid indexes on Heroku.** `pg_dump` leaves out an index that a failed
   `CREATE INDEX CONCURRENTLY` left invalid, so the index checks leave it
   out too. Otherwise Build indexes and Cut over could never pass.
+- **Extension tables.** `bucardo add all tables` also adds tables that
+  extensions own, such as PostGIS's `spatial_ref_sys` in `public`, and the
+  Heroku role can't put triggers on them. pg-migrate leaves them out of every
+  step (`migrated_tables_where` in `sandbox/lib.sh`). Bucardo's `-T` matches
+  a bare table name in every schema, so `start_sync.sh` checks the
+  relgroup's table count afterwards. The test harness has a stand-in PostGIS
+  in `public` (`test/extensions`).
 - **Generated columns.** Bucardo 5.6.0 puts generated columns in its COPY
   column list, which Postgres rejects. `start_sync.sh` adds a `customcols`
   clause listing only the ordinary columns.
@@ -439,3 +455,12 @@ all of these.
 - Indexes are built under Render's collation; if preflight reports a
   difference, a person decides whether the sort-order change is acceptable.
 - Large objects are not migrated.
+- Rows added to an extension's own tables are not migrated. Preflight warns
+  about custom SRIDs in PostGIS's `spatial_ref_sys`, with SQL that adds them
+  on Render, but not about other extensions' tables.
+- Start sync can fail under heavy write traffic: with a deadlock while
+  Bucardo adds its triggers, or with `too many connections for role` when
+  the app leaves Bucardo no connections. Rerun it once the cause is gone
+  (docs/runbook.md, "If something goes wrong").
+  [docs/future-work.md](docs/future-work.md) proposes a retry on deadlocks
+  and a connection check before Bucardo starts, as a Render Workflow.

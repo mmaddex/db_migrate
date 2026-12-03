@@ -204,9 +204,18 @@ fi
 no_trigger="$(psql_src -c "
   SELECT string_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname), ', ' ORDER BY n.nspname, c.relname)
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+  WHERE $(migrated_tables_where)
     AND NOT has_table_privilege(c.oid, 'TRIGGER')")"
 [ -z "$no_trigger" ] || blocker "the Heroku role cannot create triggers on: $no_trigger"
+# Tables an extension owns aren't migrated (migrated_tables_where): say which.
+ext_tables="$(psql_src -c "
+  SELECT string_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname)||' ('||e.extname||')', ', '
+                    ORDER BY n.nspname, c.relname)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+  JOIN pg_extension e ON e.oid = d.refobjid
+  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))")"
+[ -z "$ext_tables" ] || info "not replicated, because an extension owns them and Load schema's CREATE EXTENSION creates them on Render: $ext_tables"
 [ "$(psql_dst -c "SELECT has_database_privilege(current_database(), 'CREATE')")" = t ] \
   || blocker "the Render role lacks CREATE on its database (needed for schemas and extensions)"
 
@@ -284,6 +293,56 @@ else
   [ -z "$created" ] || info "Load schema installs these extensions on Render: $created"
 fi
 
+# ---------------------------------------------------- PostGIS custom SRIDs
+# PostGIS's spatial_ref_sys isn't migrated, wherever PostGIS lives: Render's
+# CREATE EXTENSION fills its own with the coordinate systems PostGIS ships.
+# Rows someone added on Heroku (custom SRIDs) aren't among them. PostGIS
+# registers a filter that picks out exactly those rows, and pg_dump dumps them
+# with it; preflight runs it on Heroku, so the filter never leaves the
+# database. Without one, preflight can't tell and stays quiet. Render keeps
+# its own definition of an SRID it already has: the SQL adds only the others.
+srs_row="$(psql_src -c "
+  SELECT quote_ident(n.nspname) || '.spatial_ref_sys', n.nspname,
+         (xpath('/row/s/text()', query_to_xml(format(
+            'SELECT string_agg(srid::text, '','' ORDER BY srid) AS s FROM %I.spatial_ref_sys %s', n.nspname,
+            coalesce(nullif(e.extcondition[array_position(e.extconfig, c.oid)], ''), 'WHERE false')),
+          false, true, '')))[1]
+  FROM pg_extension e
+  JOIN pg_namespace n ON n.oid = e.extnamespace
+  JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'spatial_ref_sys'
+  WHERE e.extname = 'postgis'")"
+IFS=$'\t' read -r srs srs_schema custom <<<"$srs_row"
+# "910001, 910002 and 3 more"; $1 is a comma-separated list.
+srid_list() { tr ',' '\n' <<<"$1" | awk 'NR <= 10 { printf "%s%s", (NR > 1 ? ", " : ""), $0 } END { if (NR > 10) printf " and %d more", NR - 10 }'; }
+if [ -n "$custom" ]; then
+  r_srs="$(psql_dst -c "
+    SELECT quote_ident(n.nspname) || '.spatial_ref_sys'
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'postgis'")"
+  if [ -n "$r_srs" ]; then
+    missing="$(psql_dst -c "
+      SELECT string_agg(s::text, ',' ORDER BY s) FROM unnest('{$custom}'::int[]) s
+      WHERE NOT EXISTS (SELECT 1 FROM $r_srs r WHERE r.srid = s)")"
+    create=""
+  else
+    # Render has no PostGIS yet: the SQL creates it where Load schema would.
+    missing="$custom" r_srs="$srs"
+    create="$(extension_sql postgis "$srs_schema" '; ') "
+  fi
+  if [ -z "$missing" ]; then
+    info "Render has the custom SRIDs in Heroku's $srs: $(srid_list "$custom")"
+  else
+    # One line, like every report line: newlines in the text become spaces
+    # (WKT and PROJ strings don't depend on them).
+    values="$(psql_src -c "
+      SELECT string_agg(format('(%s, %L, %L, %L, %L)', srid, translate(auth_name, E'\r\n', '  '), auth_srid,
+                               translate(srtext, E'\r\n', '  '), translate(proj4text, E'\r\n', '  ')),
+                        ', ' ORDER BY srid)
+      FROM $srs WHERE srid = ANY ('{$missing}'::int[])")"
+    n_missing="$(tr ',' '\n' <<<"$missing" | grep -c .)"
+    warning "Heroku's $srs has $n_missing custom SRID(s) that didn't come with PostGIS, and Render lacks them: $(srid_list "$missing"). pg-migrate doesn't copy spatial_ref_sys, because Render's PostGIS brings its own, so ST_Transform and other functions that look these SRIDs up would fail on Render. To fix, run this on Render, then run preflight again: \`${create}INSERT INTO $r_srs (srid, auth_name, auth_srid, srtext, proj4text) VALUES $values ON CONFLICT (srid) DO NOTHING;\` If Render answers permission denied for table spatial_ref_sys, ask Render support to run it."
+  fi
+fi
+
 # ---------------------------------------------------- collation / encoding
 src_loc="$(psql_src -c "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname = current_database()")"
 dst_loc="$(psql_dst -c "SELECT pg_encoding_to_char(encoding), datcollate, datctype FROM pg_database WHERE datname = current_database()")"
@@ -309,14 +368,13 @@ heroku_invalid="$(invalid_indexes psql_src | paste -sd, - | sed 's/,/, /g')"
 gencols="$(psql_src -c "
   SELECT string_agg(DISTINCT quote_ident(n.nspname)||'.'||quote_ident(c.relname), ', ')
   FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE a.attgenerated <> '' AND NOT a.attisdropped AND c.relkind IN ('r','p')
-    AND n.nspname = ANY ($(schemas_sql))" 2>/dev/null || true)"
+  WHERE a.attgenerated <> '' AND NOT a.attisdropped AND $(migrated_tables_where)" 2>/dev/null || true)"
 [ -z "$gencols" ] || info "tables with generated columns; start_sync.sh excludes those columns from Bucardo's COPY (customcols) and Render computes them: $gencols"
 
 unlogged="$(psql_src -c "
   SELECT string_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname), ', ' ORDER BY n.nspname, c.relname)
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relpersistence = 'u' AND c.relkind = 'r' AND n.nspname = ANY ($(schemas_sql))")"
+  WHERE c.relpersistence = 'u' AND $(migrated_tables_where)")"
 [ -z "$unlogged" ] || warning "unlogged tables (replicated, but contents are lost if Render restarts): $unlogged"
 
 # ------------------------------------------------------ Heroku specifics
@@ -341,7 +399,7 @@ fi
 # --------------------------------------------------------- target state
 dst_tables="$(psql_dst -c "
   SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))")"
+  WHERE $(migrated_tables_where)")"
 if [ "$dst_tables" != 0 ]; then
   if has_state schema.done; then
     info "Render already has $dst_tables table(s) in $SCHEMAS (schema loaded at $(state_time schema.done))"
@@ -360,7 +418,7 @@ $(psql_src -c "
          pg_size_pretty(pg_total_relation_size(c.oid)),
          greatest(c.reltuples, 0)::bigint
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r','p') AND n.nspname = ANY ($(schemas_sql))
+  WHERE $(migrated_tables_where)
   ORDER BY pg_total_relation_size(c.oid) DESC LIMIT 25")
 EOF
 ntables="$(list_tables psql_src | grep -c . || true)"

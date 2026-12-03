@@ -1,0 +1,8 @@
+# pg-migrate test: a stand-in for PostGIS, with only its spatial_ref_sys
+# table. Installed in public by the platform's superuser on the source, as on
+# Heroku databases from before heroku_ext, so the app role can't put
+# Bucardo's triggers on it. docker-compose.yml mounts it everywhere.
+comment = 'pg-migrate test: stand-in for PostGIS (spatial_ref_sys only)'
+default_version = '1.0'
+relocatable = false
+trusted = true

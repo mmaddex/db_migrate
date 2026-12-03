@@ -10,6 +10,10 @@ achieved rate falls below the target and the readout shows it.
 Switching the target sends new requests to the other database; requests in
 flight finish where they started. Pausing writes takes write queries out of
 the mix, as Heroku maintenance mode would.
+
+For the history (history.py), each second also keeps a latency histogram, and
+each query a per-minute tally (QueryMinute). Every event goes to on_event.
+After a restart, restore() puts the saved timeline back in front of the new one.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from dataclasses import dataclass, field
 import psycopg
 from psycopg_pool import PoolTimeout
 
+from . import hist
 from .queries import ALL, Query
 from .targets import Target
 
@@ -32,6 +37,7 @@ log = logging.getLogger("pgload.engine")
 WINDOW = 900          # seconds of per-second history kept for charts
 LAT_KEEP = 2000       # latency samples kept per second
 TICK = 0.01
+QUERY_MINUTES_KEPT = 10  # minutes of per-query tallies kept for the history writer to collect
 
 
 def pct(sorted_vals: list[float], p: float) -> float | None:
@@ -53,8 +59,11 @@ class Second:
     writes: int = 0
     lat: list = field(default_factory=list)
     seen: int = 0
+    hist: dict = field(default_factory=dict)
 
     def add_latency(self, ms: float) -> None:
+        b = hist.bucket(ms)
+        self.hist[b] = self.hist.get(b, 0) + 1
         self.seen += 1
         if len(self.lat) < LAT_KEEP:
             self.lat.append(ms)
@@ -68,6 +77,16 @@ class Second:
         return {"t": self.t, "target": self.target, "rps_target": self.rps_target, "started": self.started,
                 "ok": self.ok, "err": self.err, "shed": self.shed, "writes": self.writes,
                 "p50": pct(s, 50), "p95": pct(s, 95), "p99": pct(s, 99)}
+
+
+@dataclass
+class QueryMinute:
+    """One query's results on one database in one minute, for the history."""
+    ok: int = 0
+    err: int = 0
+    rows: int = 0
+    hist: dict = field(default_factory=dict)
+    errors: dict = field(default_factory=dict)  # code -> [count, last message]
 
 
 class QueryStats:
@@ -113,14 +132,28 @@ class Engine:
         self._tasks: set[asyncio.Task] = set()
         self._task: asyncio.Task | None = None
         self._pick_cache: tuple | None = None
-        self.event("engine", f"started; traffic goes to {self.targets[active].label}")
+        self.qminutes: dict[int, dict[tuple[str, str], QueryMinute]] = {}
+        self.restored_series: list[dict] = []  # seconds from before a restart (restore)
+        self.on_event = None  # called with every event dict (history.py saves them)
+        self.event("engine", f"app started; traffic goes to {self.targets[active].label}")
 
     # ------------------------------------------------------------ control
     def event(self, kind: str, text: str, **extra) -> dict:
         e = {"t": time.time(), "kind": kind, "text": text, **extra}
         self.events.append(e)
         log.info("event %s: %s", kind, text)
+        if self.on_event:
+            self.on_event(e)
         return e
+
+    def restore(self, events: list[dict], series: list[dict]) -> None:
+        """Put the timeline saved before a restart in front of this run's: events, the
+        write pauses among them, and the last few minutes of per-second results."""
+        self.events = collections.deque([*events, *self.events], maxlen=self.events.maxlen)
+        pauses = [e["pause"] for e in events if e.get("kind") == "writes" and isinstance(e.get("pause"), dict)]
+        self.write_downtimes = pauses + self.write_downtimes
+        first = self.seconds[0].t if self.seconds else int(time.time())
+        self.restored_series = [s for s in series if s["t"] < first][-WINDOW:]
 
     def set_rps(self, rps: float) -> None:
         rps = max(0.0, min(float(rps), self.max_rps))
@@ -138,11 +171,11 @@ class Engine:
             self.event("writes", "writes paused" + (f" by {who}" if who else ""))
         else:
             dur = time.time() - self.write_pause_started if self.write_pause_started else 0
-            self.write_downtimes.append({"from": self.write_pause_started, "to": time.time(), "seconds": dur,
-                                         "target": self.active})
+            pause = {"from": self.write_pause_started, "to": time.time(), "seconds": dur, "target": self.active}
+            self.write_downtimes.append(pause)
             self.write_pause_started = None
             self.event("writes", f"writes resumed on {self.targets[self.active].label} after {dur:.1f} s"
-                       + (f" by {who}" if who else ""))
+                       + (f" by {who}" if who else ""), pause=pause)
 
     def set_paused(self, paused: bool) -> None:
         if paused != self.paused:
@@ -183,6 +216,7 @@ class Engine:
         self._task = asyncio.create_task(self._loop(), name="pgload-scheduler")
 
     async def stop(self) -> None:
+        self.event("engine", "app stopping")
         if self._task:
             self._task.cancel()
             try:
@@ -239,7 +273,9 @@ class Engine:
             while due >= 1:
                 due -= 1
                 sec.started += 1
-                if self.inflight >= self.concurrency:
+                # The pool may be capped below the concurrency (Target.pool_max):
+                # count the excess as shed rather than queue it for a connection.
+                if self.inflight >= self.concurrency or self.inflight_by_target[target.name] >= target.pool_max:
                     sec.shed += 1
                     self.totals["shed"] += 1
                     continue
@@ -285,6 +321,7 @@ class Engine:
         ms = (time.perf_counter() - t0) * 1000
         now = time.time()
         sec = self._second(now)
+        qm = self._query_minute(now, q.name, target.name)
         qs = self.qstats[q.name]
         qs.recent.append((now, ok))
         qs.by_target[target.name] += 1
@@ -297,6 +334,10 @@ class Engine:
             qs.rows += rows or 0
             qs.lat.append(ms)
             self.totals["ok"] += 1
+            qm.ok += 1
+            qm.rows += rows or 0
+            b = hist.bucket(ms)
+            qm.hist[b] = qm.hist.get(b, 0) + 1
         else:
             sec.err += 1
             qs.err += 1
@@ -304,11 +345,34 @@ class Engine:
             e = {"t": now, "query": q.name, "target": target.name, **err}
             qs.last_error = e
             self.errors.append(e)
+            qm.err += 1
+            n, _ = qm.errors.get(err["code"], (0, ""))
+            qm.errors[err["code"]] = [n + 1, err["message"]]
+
+    def _query_minute(self, now: float, query: str, target: str) -> QueryMinute:
+        m = int(now // 60) * 60
+        bucket = self.qminutes.get(m)
+        if bucket is None:
+            bucket = self.qminutes[m] = {}
+            for old in [k for k in self.qminutes if k < m - QUERY_MINUTES_KEPT * 60]:
+                del self.qminutes[old]
+        qm = bucket.get((query, target))
+        if qm is None:
+            qm = bucket[(query, target)] = QueryMinute()
+        return qm
+
+    def take_query_minutes(self, before: float) -> dict[int, dict[tuple[str, str], QueryMinute]]:
+        """Remove and return the per-query tallies of minutes that ended before `before`."""
+        done = {m: v for m, v in self.qminutes.items() if m + 60 <= before}
+        for m in done:
+            del self.qminutes[m]
+        return done
 
     # --------------------------------------------------------------- views
     def series(self, seconds: int = 300) -> list[dict]:
         now = int(time.time())
-        return [s.summary() for s in self.seconds if s.t >= now - seconds and s.t < now]
+        return ([s for s in self.restored_series if s["t"] >= now - seconds]
+                + [s.summary() for s in self.seconds if s.t >= now - seconds and s.t < now])
 
     def view(self) -> dict:
         now = time.time()
@@ -327,7 +391,6 @@ class Engine:
             "queries": {name: qs.view(now) for name, qs in self.qstats.items()},
             "errors": list(self.errors)[-30:][::-1],
             "events": list(self.events)[-200:],
-            "targets": {k: {"label": t.label, "display": t.display, "params_ready": t.params.ready,
-                            "params_error": t.params.s.error, "pool": t.pool.get_stats()}
-                        for k, t in self.targets.items()},
+            "limit": min(self.concurrency, self.targets[self.active].pool_max),
+            "targets": {k: t.view() for k, t in self.targets.items()},
         }
