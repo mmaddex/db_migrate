@@ -88,11 +88,12 @@ $extra
 EOF
   while IFS= read -r idx; do
     [ -n "$idx" ] || continue
-    report "  MISMATCH  index $idx  invalid on Render"
+    rec="$(index_failure "$idx")"
+    report "  MISMATCH  index $idx  invalid on Render${rec:+; Build indexes failed at ${rec%%$'\t'*}: ${rec#*$'\t'}}"
   done <<EOF
 $invalid
 EOF
-  die "Render's indexes don't match Heroku's (Heroku=$n_src Render=$n_dst); did a schema migration run on Heroku after Load schema? Bucardo left running, so writes to Heroku can resume while you fix it. On Render, build each index missing there with CREATE INDEX CONCURRENTLY and the definition above, drop each one Heroku doesn't have, and drop and rebuild each invalid one. Then rerun cutover.sh --confirm. Do NOT point the app at Render."
+  die "Render's indexes don't match Heroku's (Heroku=$n_src Render=$n_dst); did a schema migration run on Heroku after Load schema? Bucardo left running, so writes to Heroku can resume while you fix it. On Render, build each index missing there with CREATE INDEX CONCURRENTLY and the definition above, and drop each one Heroku doesn't have. Run Build indexes again to drop and rebuild the invalid ones; one that Load schema didn't defer it only drops, so build that one as above. Then rerun cutover.sh --confirm. Do NOT point the app at Render."
 fi
 report "indexes: all $n_src on Heroku present and valid on Render"
 

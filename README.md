@@ -234,6 +234,14 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      building after its client is gone.
    - With `--jobs N`, it builds N tables at once, and each table's indexes
      one after another.
+   - When a build fails, it records the error, waits for Render to answer
+     again (up to `INDEX_RENDER_WAIT` seconds, as after a restart), and
+     waits for any build Render is still running on that table before it
+     moves on. It makes three attempts, dropping and rebuilding invalid
+     indexes each time.
+   - Status lists an index that a failed build left invalid, with the error
+     and what to do. It doesn't list one that is still being built. While
+     any are invalid, the step can run again, even after it has finished.
    - It checks that Render has every index Heroku has, all valid. It leaves
      out indexes that are invalid on Heroku, which `pg_dump` doesn't dump.
      Preflight warns about those.
@@ -413,6 +421,14 @@ all of these.
   `CREATE INDEX CONCURRENTLY` dies, Render keeps building. Dropping that
   index or running `ANALYZE` on its table deadlocks with the build in the
   same way, so `build_indexes.sh` waits for builds it didn't start.
+- **A build's client can fail while Render keeps building.** When a
+  connection drops mid-build (for example, a NAT drops it after a long silent
+  `CREATE INDEX CONCURRENTLY`), the build goes on without its client. The
+  next build on that table then deadlocks with it, and Postgres cancels the
+  orphan, which leaves its index invalid after a full scan. A build that
+  outlasts the drop on every attempt never finishes. The service file now
+  sets TCP keepalives, and `build_indexes.sh` waits for builds still running
+  on a table after a statement fails.
 - **Invalid indexes on Heroku.** `pg_dump` leaves out an index that a failed
   `CREATE INDEX CONCURRENTLY` left invalid, so the index checks leave it
   out too. Otherwise Build indexes and Cut over could never pass.

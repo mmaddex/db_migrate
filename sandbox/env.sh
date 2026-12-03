@@ -44,7 +44,10 @@ LOG_DIR="$WORK_DIR/logs"
 ARTIFACT_DIR="$WORK_DIR/artifacts"
 STATE_DIR="$WORK_DIR/state"
 JOB_DIR="$WORK_DIR/jobs"
-export WORK_DIR LOG_DIR ARTIFACT_DIR STATE_DIR JOB_DIR
+# Why each index build failed in the latest Build indexes run, for status.sh:
+# index, time, error, one tab-separated line per failure.
+INDEX_FAILURES="$STATE_DIR/index_failures.tsv"
+export WORK_DIR LOG_DIR ARTIFACT_DIR STATE_DIR JOB_DIR INDEX_FAILURES
 
 # Local control cluster for Bucardo. Kept outside WORK_DIR so artifact
 # downloads never include it.
@@ -90,6 +93,9 @@ umask 022
 : "${WATCHDOG_INTERVAL:=60}"
 : "${LOG_ROTATE_MB:=200}"
 : "${INDEX_MAINTENANCE_WORK_MEM:=512MB}"
+# How long Build indexes waits, in seconds, for Render's database to answer
+# again when it stops answering mid-build (a restart or a failover).
+: "${INDEX_RENDER_WAIT:=900}"
 : "${CUTOVER_KICK_TIMEOUT:=0}"
 # How long start_sync.sh waits for Bucardo to validate the sync and run it.
 : "${SYNC_START_TIMEOUT:=600}"
@@ -100,7 +106,7 @@ umask 022
 # only from this percentage of the database's size (a number, 0 = always).
 : "${KEYS_DISK_WARN_PERCENT:=5}"
 export SYNC_NAME SCHEMAS PGCONNECT_TIMEOUT PGAPPNAME WATCHDOG_INTERVAL \
-  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
+  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
   STATUS_EXACT_COUNT_MB KEYS_DISK_WARN_PERCENT
 
 # Locale for tools; C.UTF-8 always exists in Debian.

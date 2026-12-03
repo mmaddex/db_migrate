@@ -139,6 +139,14 @@ Give them a key by hand.
    `waiting for an index build this run didn't start` and gives the
    `pg_cancel_backend` call that stops it), then continues.
    The phase becomes `Replicating`.
+
+   If Status shows **Invalid indexes on Render**, a build failed or was
+   interrupted. Postgres can't use those indexes, and Cut over refuses to
+   run. Each one shows its error and what to do. Usually that means running
+   **Build indexes** again, which is enabled again until the indexes are
+   valid: it drops and rebuilds them. Fix the cause first when the hint names
+   one, such as a full disk. An index that is still being built is not
+   listed. It appears under **Building**.
 4. **More actions > Fetch artifacts** saves the schema dumps and reports as a
    download.
 
@@ -217,8 +225,11 @@ migration. Each migration gets its own sandbox.
    running. For a table, investigate with **Exact row counts**. For an index,
    a schema migration probably ran on Heroku after Load schema: on Render,
    build each index it lists as missing with `CREATE INDEX CONCURRENTLY` and
-   the definition it shows, drop each one Heroku doesn't have, and drop and
-   rebuild each invalid one. You can turn Heroku writes back on while you do.
+   the definition it shows, and drop each one Heroku doesn't have. For an
+   index it lists as invalid, run **Build indexes** again, which drops and
+   rebuilds it. If Load schema didn't defer that index, Build indexes only
+   drops it: build it as above. You can turn Heroku writes back on while you
+   do.
    Then run Cut over again.
 5. Point the app at Render. Use the internal URL if the app runs on Render.
 6. Bring the app back up.

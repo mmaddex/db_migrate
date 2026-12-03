@@ -89,11 +89,26 @@ if [ $dst_up = 1 ]; then
       'phase', p.phase, 'blocks_done', p.blocks_done, 'blocks_total', p.blocks_total,
       'tuples_done', p.tuples_done, 'tuples_total', p.tuples_total)), '[]')
     FROM pg_stat_progress_create_index p" 2>/dev/null || echo '[]')"
+  # Invalid indexes no build is working on: a failed or interrupted build left
+  # them. An index stays invalid while CREATE INDEX CONCURRENTLY builds it,
+  # and index_progress lists those.
   invalid_indexes="$(psql_dst -c "
-    SELECT coalesce(json_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname)), '[]')
+    SELECT coalesce(json_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname) ORDER BY n.nspname, c.relname), '[]')
     FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE NOT i.indisvalid AND n.nspname = ANY ($(schemas_sql))" 2>/dev/null || echo '[]')"
+    WHERE NOT i.indisvalid AND n.nspname = ANY ($(schemas_sql))
+      AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p WHERE p.index_relid = i.indexrelid)" 2>/dev/null || echo '[]')"
 fi
+# Each one with the error Build indexes recorded for it, if any, and what to do.
+invalid_details='[]'
+while IFS= read -r idx; do
+  [ -n "$idx" ] || continue
+  rec="$(index_failure "$idx")"
+  at="" err=""
+  [ -z "$rec" ] || { at="${rec%%$'\t'*}"; err="${rec#*$'\t'}"; }
+  invalid_details="$(jq -c --arg i "$idx" --arg at "$at" --arg e "$err" --arg h "$(index_failure_hint "$err")" \
+    '. + [{index: $i, failed_at: (if $at == "" then null else $at end), error: (if $e == "" then null else $e end), hint: $h}]' \
+    <<<"$invalid_details")"
+done < <(jq -r '.[]' <<<"$invalid_indexes")
 
 # ---------------------------------------------------------------- tables
 # One row per table: name, rows, and whether the count is exact (t/f).
@@ -187,6 +202,8 @@ else
   # back to copying.
   if [ $copy_rc = 1 ] || { [ $copy_rc = 2 ] && ! has_state indexes.done && [ $indexing = false ]; }; then
     phase="copying"; detail="$reason"
+  elif has_state indexes.done && [ "$invalid_indexes" != '[]' ]; then
+    phase="replicating"; detail="indexes built at $(state_time indexes.done), but $(jq length <<<"$invalid_indexes") invalid now; run build_indexes.sh again"
   elif has_state indexes.done; then
     phase="replicating"; detail="indexes built at $(state_time indexes.done); ready for cutover"
   elif [ $indexing = true ]; then
@@ -249,7 +266,8 @@ REPORT="$(jq -n \
   --argjson pg_local "$pg_local" --argjson bucardo "$bucardo" --argjson sync_running "$sync_running" --argjson watchdog "$watchdog" \
   --argjson hb_age "$hb_age" --argjson otc "$otc" --argjson sync_status "$sync_status" \
   --argjson last_run "$last_run" --argjson copy "$copy_progress" --argjson idx "$index_progress" \
-  --argjson invalid "$invalid_indexes" --argjson jobs "$jobs_json" --argjson markers "$markers" \
+  --argjson invalid "$invalid_indexes" --argjson invalid_details "$invalid_details" \
+  --argjson jobs "$jobs_json" --argjson markers "$markers" \
   --rawfile src "$TMP/src.tsv" --rawfile dst "$TMP/dst.tsv" \
   --arg log_tail "$log_tail" --arg restarts "$restarts" \
   --args '
@@ -264,7 +282,7 @@ REPORT="$(jq -n \
     phase: $phase, phase_detail: $detail, healthy: $healthy,
     processes: {local_postgres: $pg_local, bucardo: $bucardo, sync: $sync_running, watchdog: $watchdog, watchdog_heartbeat_age_s: $hb_age},
     bucardo_sync: {onetimecopy: $otc, status: $sync_status, last_run: $last_run},
-    copy_progress: $copy, index_progress: $idx, invalid_indexes: $invalid,
+    copy_progress: $copy, index_progress: $idx, invalid_indexes: $invalid, invalid_index_details: $invalid_details,
     markers: $markers, jobs: $jobs, exact_counts: ($tables | all(.exact)),
     tables: $tables,
     totals: {source_rows: ([$S[].n] | map(. // 0) | add // 0), target_rows: ([$D[].n] | map(. // 0) | add // 0)},
@@ -291,6 +309,7 @@ jq -r '
   (if (.copy_progress | length) > 0 then "COPYING:  " + (.copy_progress | map("\(.table) \(.tuples) rows") | join(", ")) else empty end),
   (if (.index_progress | length) > 0 then "INDEXING: " + (.index_progress | map("\(.index) \(.phase)") | join(", ")) else empty end),
   (if (.invalid_indexes | length) > 0 then "INVALID INDEXES: " + (.invalid_indexes | join(", ")) else empty end),
+  (.invalid_index_details[] | "  \(.index): \(.error // "no error recorded")", "    \(.hint)"),
   (if (.errors | length) > 0 then "ERRORS:   " + (.errors | join("; ")) else empty end),
   "",
   ("TABLE (\(if .exact_counts then "exact rows" elif any(.tables[]; .exact) then "rows, ~ estimated" else "estimated rows" end))" | . + (" " * (41 - length)) + "     SOURCE       TARGET"),

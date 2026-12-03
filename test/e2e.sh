@@ -494,6 +494,44 @@ pass "ignored the index that is invalid on Heroku"
 [ "$(dst -c "SELECT obj_description('billing.invoices_order_id_idx'::regclass)")" = "lookup by order" ] || fail "index comment not applied"
 wait_phase replicating 60
 
+step "build_indexes.sh again, when its connection fails mid-build and Render keeps building"
+# The client of a CREATE INDEX CONCURRENTLY dies, as when a NAT drops a
+# connection idle for the length of a long build, and Render keeps building.
+# The next build on that table must wait for the orphan: started at once, it
+# deadlocks with it, and Postgres cancels the orphan, whose scan is done,
+# leaving its index invalid. Status mustn't call an index invalid while it's
+# being built. Build indexes reruns after indexes.done to rebuild.
+dst -c "DROP INDEX CONCURRENTLY public.orders_customer_id_idx" -c "DROP INDEX CONCURRENTLY public.orders_status_created_idx"
+admin_dst -c "BEGIN" -c "LOCK public.orders IN ROW EXCLUSIVE MODE" -c "SELECT pg_sleep(12)" -c "COMMIT" >/dev/null &
+hold_orders=$!
+lock_q="SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+  WHERE l.relation = 'public.orders'::regclass AND l.mode = 'RowExclusiveLock' AND l.granted AND a.query LIKE 'SELECT pg_sleep(%'"
+for i in $(seq 1 20); do [ "$(admin_dst -c "$lock_q")" = 1 ] && break; sleep 0.5; [ "$i" -lt 20 ] || fail "could not lock public.orders"; done
+mig /opt/migrate/job.sh start build_indexes.sh
+for i in $(seq 1 60); do [ "$(admin_dst -c "$progress_q")" = 1 ] && break; sleep 0.5; [ "$i" -lt 60 ] || fail "the build on public.orders did not start"; done
+mig pkill -f -- '-d service=render -f -' || fail "no psql client building an index to kill"
+sleep 2
+st="$(mig /opt/migrate/status.sh --json)"
+# index_progress names an index as regclass prints it: without the schema when
+# it's on the search path.
+jq -e '.invalid_indexes == [] and .invalid_index_details == [] and any(.index_progress[]; .index | endswith("orders_customer_id_idx"))' >/dev/null <<<"$st" \
+  || { jq -c '{invalid_indexes, invalid_index_details, index_progress}' <<<"$st"; fail "status called an index being built invalid"; }
+pass "status lists the orphaned build as building, not invalid"
+mig /opt/migrate/job.sh wait build_indexes.sh 600 || { mig /opt/migrate/job.sh tail build_indexes.sh 80; fail "build_indexes failed"; }
+wait "$hold_orders"
+build_log="$(mig /opt/migrate/job.sh tail build_indexes.sh 200)"
+grep -q "waiting for an index build Render is still running after the statement failed: pid [0-9]*, public.orders_customer_id_idx on public.orders" <<<"$build_log" \
+  || { printf '%s\n' "$build_log"; fail "build_indexes did not wait for the build its failed statement left running"; }
+for bad in 'deadlock detected' 'dropping invalid index'; do
+  grep -q "$bad" <<<"$build_log" && { printf '%s\n' "$build_log"; fail "build_indexes log has '$bad'"; }
+done
+mig awk -F'\t' '$1 == "public.orders_customer_id_idx" { f = 1 } END { exit !f }' /var/lib/migrate/state/index_failures.tsv \
+  || fail "the failed statement wasn't recorded"
+[ "$(dst -c "SELECT count(*) FROM pg_index WHERE NOT indisvalid AND indexrelid IN ('public.orders_customer_id_idx'::regclass, 'public.orders_status_created_idx'::regclass)")" = 0 ] \
+  || fail "orders indexes invalid after the rerun"
+pass "waited for the orphaned build: no deadlock, nothing rebuilt"
+wait_phase replicating 60
+
 # ---------------------------------------------------------------- watchdog
 step "watchdog restarts a killed Bucardo"
 mig bash -c 'kill "$(head -n1 /var/run/bucardo/bucardo.mcp.pid)"'
@@ -631,6 +669,12 @@ if dst -c "CREATE UNIQUE INDEX CONCURRENTLY orders_created_idx ON public.orders 
   fail "a unique index on orders.status should fail to build"
 fi
 cutover_refuses 'MISMATCH  index public.orders_created_idx  invalid on Render'
+grep -q 'Run Build indexes again to drop and rebuild the invalid ones' <<<"$out" || { printf '%s\n' "$out" >&2; fail "cutover did not say how to fix the invalid index"; }
+st="$(mig /opt/migrate/status.sh --json)"
+jq -e '.invalid_indexes == ["public.orders_created_idx"] and (.invalid_index_details[0].hint | test("Run Build indexes again"))
+       and (.phase_detail | test("1 invalid now"))' >/dev/null <<<"$st" \
+  || { jq -c '{invalid_indexes, invalid_index_details, phase_detail}' <<<"$st"; fail "status did not report the invalid index with what to do"; }
+pass "status reports the invalid index and what to do"
 dst -c "DROP INDEX CONCURRENTLY public.orders_created_idx" -c "CREATE INDEX CONCURRENTLY orders_created_idx ON public.orders (created_at)"
 pass "cutover refuses missing and invalid indexes and leaves Bucardo running"
 mig /opt/migrate/cutover.sh --confirm | tee "${TMPDIR:-/tmp}/pgm-cutover.txt"

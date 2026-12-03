@@ -77,6 +77,12 @@ function report(v) { return (v.status && v.status.report) || null; }
 function remote(v) { const r = report(v); return (r && r.status) || null; }
 function sandbox(v) { const r = report(v); return (r && r.sandbox) || null; }
 function markers(v) { const s = remote(v); return (s && s.markers) || {}; }
+// Indexes on Render that a failed or interrupted build left invalid (not
+// ones being built), each {index, error, hint}.
+function invalidIndexes(s) {
+  if (!s) return [];
+  return s.invalid_index_details || (s.invalid_indexes || []).map((index) => ({ index }));
+}
 // Render suspends a sandbox that's idle between steps; the next step wakes it.
 const ASLEEP = ['suspending', 'suspended', 'resuming'];
 function usable(v) { const sb = sandbox(v); return !!sb && (sb.status === 'running' || ASLEEP.includes(sb.status)); }
@@ -541,6 +547,7 @@ function stepModel(v) {
   const mk = markers(v);
   const running = usable(v); // a suspended sandbox wakes for the step
   const phase = s ? s.phase : null;
+  const invalidLeft = invalidIndexes(s).length;
   const imported = system && system.latest_image && system.latest_image.tag;
   const cleanupDone = !!(mk['cleanup_source.done'] || v.cleanup_done_locally);
   // Only Start sync puts Bucardo objects on Heroku; without it there's nothing to clean up.
@@ -570,8 +577,11 @@ function stepModel(v) {
     { key: 'start_sync', title: 'Start replication', done: !!mk['sync.started'] && phase && !['copying'].includes(phase),
       desc: phase === 'copying' ? 'Initial copy in progress.' : 'Bucardo copies every table, then keeps replicating changes.',
       enabled: running && !!mk['schema.done'] && !mk['cutover.done'] },
-    { key: 'build_indexes', title: 'Build indexes', done: !!mk['indexes.done'],
-      desc: 'Builds the deferred indexes concurrently on Render.', enabled: running && ['copied', 'indexing', 'replicating'].includes(phase) && !mk['indexes.done'] },
+    // Not done while indexes are left invalid, so it can run again and rebuild them.
+    { key: 'build_indexes', title: 'Build indexes', done: !!mk['indexes.done'] && !invalidLeft,
+      desc: invalidLeft ? `${invalidLeft === 1 ? 'An index on Render is' : `${invalidLeft} indexes on Render are`} invalid (see Status). Running this again drops and rebuilds ${invalidLeft === 1 ? 'it' : 'them'}.`
+        : 'Builds the deferred indexes concurrently on Render.',
+      enabled: running && ['copied', 'indexing', 'replicating'].includes(phase) && (!mk['indexes.done'] || !!invalidLeft) },
     { key: 'cutover', title: 'Cut over', done: !!mk['cutover.done'], danger: true,
       desc: 'After Heroku writes stop: checks indexes, waits for replication, checks exact counts, sets sequences, stops Bucardo.',
       enabled: running && phase === 'replicating' },
@@ -833,7 +843,15 @@ function drawStatus(v) {
       return `<div class="mono">${esc(c.index)} · ${esc(c.phase)}${pct != null ? ` · ${pct}%` : ''}</div>`;
     }).join('')}</div>`);
   }
-  if ((s.invalid_indexes || []).length) parts.push(`<div class="notice warn">Invalid indexes: ${esc(s.invalid_indexes.join(', '))}</div>`);
+  const invalid = invalidIndexes(s);
+  if (invalid.length) {
+    // Older sandbox images list names only, without errors or hints.
+    const rebuilding = (v.active_job && v.active_job.action === 'build_indexes')
+      || (s.jobs || []).some((j) => j.name === 'build_indexes' && j.state === 'running');
+    const hint = (x) => (rebuilding ? '' : x.hint || 'A failed or interrupted build left it invalid, and queries can\'t use it. Run Build indexes again: it drops and rebuilds invalid indexes.');
+    parts.push(`<div class="notice warn"><strong>Invalid ${invalid.length === 1 ? 'index' : 'indexes'} on Render</strong><ul class="plain">${invalid.map((x) => `<li><span class="mono">${esc(x.index)}</span>${x.error ? `: <span class="mono">${esc(x.error)}</span>` : ''}${hint(x) ? `<div>${esc(hint(x))}</div>` : ''}</li>`).join('')}</ul>${rebuilding
+      ? `Build indexes is still running: its next attempt drops and rebuilds ${invalid.length === 1 ? 'it' : 'them'}.` : ''}</div>`);
+  }
   if ((s.watchdog_restarts || []).length) {
     parts.push(`<details data-key="watchdog-restarts"><summary>Watchdog restarts (${s.watchdog_restarts.length})</summary><pre class="log" data-key="watchdog-restarts-log" style="border-radius:4px">${esc(s.watchdog_restarts.join('\n'))}</pre></details>`);
   }

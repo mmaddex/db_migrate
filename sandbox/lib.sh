@@ -191,6 +191,15 @@ service_section() { # NAME URL [USER PASSWORD [NO_CHANNEL_BINDING]]
     done
   fi
   case "&$query" in *'&sslmode='*) ;; *) printf 'sslmode=require\n' ;; esac
+  # A CREATE INDEX CONCURRENTLY on a large table sends nothing for hours, and
+  # libpq's first keepalive otherwise waits for the kernel's default of two
+  # hours. A NAT or proxy on the way can drop the quiet connection before
+  # then. The client then fails while the database keeps building, and the
+  # next build on that table deadlocks with the orphan. These keep the
+  # connection busy enough and notice a dead one in about six minutes.
+  for pair in keepalives_idle=60 keepalives_interval=30 keepalives_count=10; do
+    case "&$query" in *"&${pair%%=*}="*) ;; *) printf '%s\n' "$pair" ;; esac
+  done
   if [ -n "$no_cb" ]; then
     case "&$query" in *'&channel_binding='*) ;; *) printf 'channel_binding=disable\n' ;; esac
   fi
@@ -321,6 +330,46 @@ compared_indexes() {
   all="$(list_indexes "$1")" || return 1
   ignored="$(invalid_indexes psql_src)" || return 1
   LC_ALL=C comm -23 <(printf '%s\n' "$all") <(printf '%s\n' "$ignored") | grep . || true
+}
+
+# index_statement_names STATEMENT -> "schema.index<TAB>schema.table" for one
+# CREATE INDEX statement as indexes.sql has it. pg_dump quotes names as
+# quote_ident does, so they match list_indexes and invalid_indexes. Fails for
+# anything else.
+index_statement_names() {
+  STMT_IN="$1" perl -e '
+    my $ident = qr/(?:"(?:[^"]|"")*"|[^\s."(]+)/;
+    $ENV{STMT_IN} =~ /^CREATE (?:UNIQUE )?INDEX (?:CONCURRENTLY )?(?:IF NOT EXISTS )?($ident) ON (?:ONLY )?($ident)\.($ident) /
+      or exit 1;
+    print "$2.$1\t$2.$3\n";'
+}
+
+# index_failure INDEX -> "time<TAB>error" of the last failure the latest
+# Build indexes run recorded for INDEX (schema.index), or nothing.
+index_failure() {
+  [ -f "$INDEX_FAILURES" ] || return 0
+  awk -F'\t' -v i="$1" '$1 == i { r = $2 "\t" $3 } END { if (r != "") print r }' "$INDEX_FAILURES"
+}
+
+# index_failure_hint ERROR -> what to do about an index build that failed
+# with ERROR (or with no recorded error), in one line.
+index_failure_hint() {
+  case "$1" in
+    *'No space left on device'*|*'could not extend file'*|*'could not write to file'*)
+      echo "Render's database ran out of disk. Add storage to it, then run Build indexes again." ;;
+    *'out of memory'*|*'could not resize shared memory'*|*'Cannot allocate memory'*)
+      echo "Render's database ran out of memory. Run Build indexes again. If it fails the same way, move the database to an instance with more memory." ;;
+    *'deadlock detected'*)
+      echo "Another session on Render locked the table during the build, such as an ANALYZE, a VACUUM, another index build or a schema change. Run Build indexes again." ;;
+    *'could not create unique index'*)
+      echo "Render has rows that break this unique index, although Heroku's copy of the index holds: the error names the key. Replication may have diverged, or Render's collation may compare the key differently. Compare those rows on both sides before you run Build indexes again." ;;
+    *'canceling statement due to user request'*)
+      echo "Someone cancelled the build on Render. Run Build indexes again." ;;
+    *'terminating connection'*|*'server closed the connection'*|*'connection to server'*|*'SSL SYSCALL'*|*'SSL connection has been closed'*|*'could not receive data'*|*'the database system is'*|*'no connection to the server'*)
+      echo "The connection to Render failed mid-build: the database restarted, the network failed, or someone ended the session. Run Build indexes again." ;;
+    *)
+      echo "A failed or interrupted build left it invalid, and queries can't use it. Run Build indexes again: it drops and rebuilds invalid indexes." ;;
+  esac
 }
 
 # Splits CREATE INDEX statements, one per line in file $1 (as indexes.sql

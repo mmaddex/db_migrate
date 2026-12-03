@@ -41,6 +41,9 @@ echo "bash $BASH_VERSION"
   check "heroku extra query param"      1 "$(printf '%s\n' "$svc" | grep -c '^connect_timeout=5$')"
   check "render defaults to require"    1 "$(printf '%s\n' "$svc" | sed -n '/^\[render\]/,/^$/p' | grep -c '^sslmode=require$')"
   check "render default port"           1 "$(printf '%s\n' "$svc" | sed -n '/^\[render\]/,/^$/p' | grep -c '^port=5432$')"
+  check "render keepalives"             3 "$(printf '%s\n' "$svc" | sed -n '/^\[render\]/,/^$/p' | grep -c '^keepalives_\(idle=60\|interval=30\|count=10\)$')"
+  ka="$(service_section x 'postgres://a:b@h/d?keepalives_idle=5' | grep '^keepalives_idle=')"
+  check "keepalive from the URL wins"   'keepalives_idle=5' "$ka"
   check "service file mode" 600 "$(stat -c %a "$PGSERVICEFILE" 2>/dev/null || stat -f %Lp "$PGSERVICEFILE")"
   case "$PGSERVICEFILE" in "$WORK_DIR"*) v=inside ;; *) v=outside ;; esac
   check "service file outside WORK_DIR" outside "$v"
@@ -114,6 +117,42 @@ EOF
   printf 'CREATE INDEX nope;\n' >"$T/bad.sql"
   group_index_statements "$T/bad.sql" "$T/groups" 2>/dev/null && v=accepted || v=refused
   check "statement without a table refused" refused "$v"
+
+  # index_statement_names: the index and table a statement builds, named as
+  # invalid_indexes names them.
+  check "index names" "$(printf 'public.orders_meta_gin\tpublic.orders')" \
+    "$(index_statement_names 'CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_meta_gin ON public.orders USING gin (meta);')"
+  check "index names, quoted" "$(printf '"my.schema"."odd ON name"\t"my.schema"."Tab le"')" \
+    "$(index_statement_names 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "odd ON name" ON "my.schema"."Tab le" USING btree (x);')"
+  check "index names, ON ONLY" "$(printf 'public.parent_idx\tpublic.parent')" \
+    "$(index_statement_names 'CREATE INDEX IF NOT EXISTS parent_idx ON ONLY public.parent USING btree (k);')"
+  index_statement_names 'ALTER TABLE x ADD y int;' >/dev/null && v=accepted || v=refused
+  check "index names: other statement refused" refused "$v"
+
+  # index_failure: the last failure recorded for an index; index_failure_hint:
+  # what to do about it.
+  check "no failures recorded" "" "$(index_failure public.orders_meta_gin)"
+  mkdir -p "$STATE_DIR"
+  printf '%s\t%s\t%s\n' public.orders_meta_gin 2026-12-03T01:00:00Z 'ERROR: deadlock detected' \
+    public.orders_open_idx 2026-12-03T01:00:01Z 'ERROR: canceling statement due to user request' \
+    public.orders_meta_gin 2026-12-03T02:00:00Z 'server closed the connection unexpectedly' >"$INDEX_FAILURES"
+  check "last failure for the index" "$(printf '2026-12-03T02:00:00Z\tserver closed the connection unexpectedly')" \
+    "$(index_failure public.orders_meta_gin)"
+  check "no failure for another index" "" "$(index_failure public.orders_meta_gi)"
+  rm -f "$INDEX_FAILURES"
+  hint() { index_failure_hint "$1" | cut -d' ' -f1-4; }
+  check "hint: disk"       "Render's database ran out"      "$(hint 'ERROR: could not extend file "base/16384/17000.12": No space left on device')"
+  check "hint: memory"     "Render's database ran out"      "$(hint 'ERROR: out of memory DETAIL: Failed on request of size 8192')"
+  check "hint: deadlock"   "Another session on Render"      "$(hint 'ERROR: deadlock detected DETAIL: Process 12 waits for ShareLock')"
+  check "hint: unique"     "Render has rows that"           "$(hint 'ERROR: could not create unique index "users_email_lower_key" DETAIL: Key (lower(email))=(a@b) is duplicated.')"
+  check "hint: cancelled"  "Someone cancelled the build"    "$(hint 'ERROR: canceling statement due to user request')"
+  check "hint: restart"    "The connection to Render"       "$(hint 'FATAL: terminating connection due to administrator command server closed the connection unexpectedly')"
+  check "hint: network"    "The connection to Render"       "$(hint 'SSL SYSCALL error: EOF detected connection to server was lost')"
+  check "hint: none"       "A failed or interrupted"        "$(hint '')"
+  check "hint: other"      "A failed or interrupted"        "$(hint 'ERROR: something else')"
+  check "every hint says what to do" 0 \
+    "$(for e in 'No space left on device' 'out of memory' 'deadlock detected' 'canceling statement due to user request' \
+         'server closed the connection' ''; do index_failure_hint "$e"; done | grep -ivc 'run Build indexes again')"
 
   # pick_client_major SRC DST MAJOR...: the pg_dump to use.
   majors=(14 15 16 17 18)
