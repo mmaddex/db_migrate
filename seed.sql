@@ -1,7 +1,14 @@
 -- seed.sql
--- Installs hstore, creates two tables and fills each with 12 rows.
--- customers.attributes is an hstore column, so the tables depend on the
--- extension.
+-- Drops everything in schema public, then installs hstore, creates two tables
+-- and fills each with 12 rows. customers.attributes is an hstore column, so
+-- the tables depend on the extension.
+--
+-- The drop takes every table, view, materialized view, foreign table,
+-- sequence, function, procedure, aggregate, type and domain in public, whoever
+-- made it (an earlier seed, loadtest/seed.py, the mig_id keys pg-migrate
+-- adds), plus pg-migrate's bucardo schema and with it Bucardo's triggers.
+-- Extensions (hstore, postgis) and the objects they own stay. It all runs in
+-- the same transaction as the load, so a failure drops nothing.
 -- Usage:
 --   psql "postgresql://USER:PASSWORD@HOST:5432/DBNAME" -f seed.sql
 
@@ -9,8 +16,66 @@
 
 BEGIN;
 
-DROP TABLE IF EXISTS order_events;
-DROP TABLE IF EXISTS customers;
+-- Drop everything in public except what extensions own. Ordered so
+-- dependents go first; CASCADE takes care of the rest, and IF EXISTS skips
+-- what an earlier CASCADE already dropped.
+DO $$
+DECLARE
+    obj     record;
+    dropped integer := 0;
+BEGIN
+    IF to_regnamespace('bucardo') IS NOT NULL THEN
+        DROP SCHEMA bucardo CASCADE;
+        RAISE INFO 'dropped schema bucardo';
+    END IF;
+
+    FOR obj IN
+        SELECT kind, ident FROM (
+            SELECT CASE c.relkind WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'v' THEN 'VIEW'
+                                  WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'S' THEN 'SEQUENCE'
+                                  ELSE 'TABLE' END AS kind,
+                   format('public.%I', c.relname) AS ident, c.relname AS name,
+                   CASE c.relkind WHEN 'm' THEN 1 WHEN 'v' THEN 2 WHEN 'f' THEN 3
+                                  WHEN 'S' THEN 5 ELSE 4 END AS ord
+            FROM pg_class c
+            WHERE c.relnamespace = 'public'::regnamespace
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND NOT c.relispartition
+              -- Skip extension members, and sequences that belong to a column.
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                                AND d.deptype IN ('e', 'i', 'a'))
+            UNION ALL
+            SELECT 'ROUTINE',
+                   format('public.%I(%s)', p.proname, pg_get_function_identity_arguments(p.oid)),
+                   p.proname, 6
+            FROM pg_proc p
+            WHERE p.pronamespace = 'public'::regnamespace
+              -- Skip extension members, and range constructors (they go with their type).
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                              WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                                AND d.deptype IN ('e', 'i'))
+            UNION ALL
+            SELECT CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END,
+                   format('public.%I', t.typname), t.typname, 7
+            FROM pg_type t
+            WHERE t.typnamespace = 'public'::regnamespace
+              AND t.typtype IN ('d', 'e', 'r', 'c')
+              -- A table's row type goes with the table; only standalone composites.
+              AND (t.typtype <> 'c' OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')
+              -- Skip extension members, and multiranges (they go with their range).
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                              WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid
+                                AND d.deptype IN ('e', 'i'))
+        ) o
+        ORDER BY ord, name
+    LOOP
+        EXECUTE format('DROP %s IF EXISTS %s CASCADE', obj.kind, obj.ident);
+        dropped := dropped + 1;
+    END LOOP;
+
+    RAISE INFO 'dropped % object(s) in schema public', dropped;
+END
+$$;
 
 CREATE EXTENSION IF NOT EXISTS hstore;
 
