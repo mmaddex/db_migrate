@@ -73,7 +73,7 @@ if local_pg_running && bucardo_installed; then
 fi
 rm -f "$BUCARDO_PIDDIR"/*.pid "$BUCARDO_PIDDIR"/fullstopbucardo 2>/dev/null || true
 
-clear_state copy.done sync.started indexes.done indexes.running cutover.started bucardo.stopped_intentionally watchdog.stop
+clear_state copy.done copy.snapshot sync.started indexes.done indexes.running cutover.started bucardo.stopped_intentionally watchdog.stop
 rm -f "$COPY_TOTAL" "$COPY_COPIED"
 say "reset_target: Render is back to the post-schema state$([ $DROP_SCHEMA = 1 ] && echo ' (schemas dropped; run schema.sh again)' || echo '; run copy_data.sh to copy again')."
 say "Bucardo triggers remain on Heroku; run cleanup_source.sh --confirm if you are not rerunning soon."

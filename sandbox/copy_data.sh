@@ -24,6 +24,16 @@
 #      row on Render and copying Heroku's current version, so replaying it
 #      again is harmless.
 #
+# Insert-only tables (keys.sh insert-only): their rows from before the
+# replication key was added have none (NULL). The copy has them as they are
+# at the snapshot, but Bucardo can't replicate a later update or delete of
+# one: it records the NULL key and replays nothing. So between steps 1 and 3
+# a trigger on Heroku starts logging every such change, and the snapshot's
+# transaction list is kept in $STATE_DIR/copy.snapshot: old_row_changes
+# (lib.sh) reports the changes the copy doesn't have, status.sh shows them
+# as an error and cutover.sh refuses. The trigger, its function and the log
+# are in the bucardo schema, so Clean up Heroku removes them with Bucardo's.
+#
 # Why not Bucardo's onetimecopy: it copies one table at a time through
 # Bucardo, and a copy that restarts (Bucardo or a database restarting
 # mid-copy) empties each table on Render with DELETE. The deleted rows' space
@@ -77,6 +87,53 @@ use_client_tools
 log "configuring Bucardo and putting its triggers on Heroku before the copy, so Heroku records every change made from now on"
 start_sync --configure-only || die "configuring Bucardo failed (see above). Fix that, then run copy_data.sh again"
 
+# ------------------------------------------- 1b. insert-only tables' old rows
+# The column keys.sh added insert-only, found by its comment.
+old_row_tables="$(psql_src -c "
+  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(a.attname)
+  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE $(migrated_tables_where) AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+    AND col_description(c.oid, a.attnum) LIKE 'pg-migrate replication key, insert-only%'
+  ORDER BY 1" </dev/null)" || die "could not list the insert-only tables on Heroku"
+if [ -n "$old_row_tables" ]; then
+  log "insert-only tables: $(cut -f1 <<<"$old_row_tables" | paste -sd' ' -). Bucardo can't replicate an update or delete of a row there without a key, so a trigger on Heroku logs any after the snapshot"
+  # SECURITY DEFINER, like Bucardo's own trigger functions: it runs with the
+  # rights of the role that created it, whichever role the app writes as.
+  psql_src <<'SQL' >/dev/null 2> >(redact >&2) || die "could not create the log of changes to old rows on Heroku (see above)"
+CREATE TABLE IF NOT EXISTS bucardo.pgmigrate_old_row_changes (
+  table_name text NOT NULL,
+  op text NOT NULL,
+  xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+  at timestamptz NOT NULL DEFAULT clock_timestamp());
+CREATE OR REPLACE FUNCTION bucardo.pgmigrate_old_row_change() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $pgm$
+BEGIN
+  INSERT INTO bucardo.pgmigrate_old_row_changes (table_name, op)
+  VALUES (format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME), TG_OP);
+  RETURN NULL;
+END
+$pgm$;
+SQL
+  # One table per transaction, with a short lock timeout: CREATE TRIGGER
+  # waits for the table's writers, and new writers wait behind it.
+  while IFS=$'\t' read -r t col; do
+    [ -n "$t" ] || continue
+    done_t=0
+    for attempt in 1 2 3 4 5; do
+      if err="$(psql_src -c "SET lock_timeout = '5s'" -c "
+           CREATE OR REPLACE TRIGGER bucardo_pgmigrate_old_rows AFTER UPDATE OR DELETE ON $t
+           FOR EACH ROW WHEN (OLD.$col IS NULL) EXECUTE FUNCTION bucardo.pgmigrate_old_row_change()" \
+           </dev/null 2>&1 >/dev/null)"; then
+        done_t=1; break
+      fi
+      warn "watching $t's old rows: attempt $attempt failed: $(printf '%s' "$err" | redact | head -n1)"
+      sleep $((attempt * 2))
+    done
+    [ $done_t = 1 ] || die "could not put the trigger that watches $t's old rows on Heroku. Retry Copy data when Heroku is quieter"
+  done <<<"$old_row_tables"
+  log "Heroku logs any update or delete of a row without a key in $(grep -c . <<<"$old_row_tables") insert-only table(s)"
+fi
+
 # The tables to copy, largest first so the longest copies start first.
 # Partitioned tables hold no rows of their own; their partitions are copied.
 tables="$(psql_src -c "
@@ -118,8 +175,12 @@ mkfifo "$COPY_TMP/snapshot.sql"
 psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
 snap_pid=$!
 exec 8>"$COPY_TMP/snapshot.sql"
+# The snapshot's transaction list goes first, in the same transaction: under
+# REPEATABLE READ both statements see the same snapshot, and once the ID is
+# there, the list is too.
 printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
   "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
+  "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
   "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8
 snapshot=""
 for _ in $(seq 1 120); do
@@ -133,6 +194,15 @@ done
 case "$snapshot" in
   ''|*[!0-9A-Fa-f-]*) die "could not export a snapshot on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')" ;;
 esac
+xids="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.xids" 2>/dev/null || true)"
+case "$xids" in
+  [0-9]*:[0-9]*:*) case "$xids" in *[!0-9:,]*) xids="" ;; esac ;;
+  *) xids="" ;;
+esac
+[ -n "$xids" ] || die "could not read the snapshot's transactions on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')"
+# For old_row_changes (lib.sh): a logged change to an old row is in the copy
+# if its transaction is visible in this snapshot.
+printf '%s\n' "$xids" >"$STATE_DIR/copy.snapshot"
 log "snapshot $snapshot exported on Heroku, after Bucardo's triggers were in place"
 
 # --------------------------------------------------------------- 4. copy

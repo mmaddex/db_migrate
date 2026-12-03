@@ -185,7 +185,10 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      a warning from `KEYS_DISK_WARN_PERCENT` (5%) of the database's size,
      and an INFO line below it. The
      runbook shows it to copy into `heroku pg:psql`, or runs it, and later
-     removes the key the same way. See
+     removes the key the same way. A table the app only inserts into can
+     skip the backfill (insert-only): old rows keep a NULL key, Copy data
+     copies them as they are, and a trigger on Heroku catches any update or
+     delete of one, which Status reports and Cut over refuses. See
      [docs/runbook.md](docs/runbook.md#replication-keys).
    - **Render superuser.** Render's default database user can't set
      `session_replication_role`. Preflight then creates `migration_super_user`
@@ -514,6 +517,13 @@ all of these.
   [docs/future-work.md](docs/future-work.md) proposes a connection check
   before Bucardo starts. Copy data doesn't deadlock with the app's writes:
   Bucardo adds its triggers one table at a time.
+- An insert-only table (Replication keys) relies on Heroku's statistics and
+  on you: the step only takes a table with no updates or deletes since the
+  statistics were last reset, but a job that hasn't run since then doesn't
+  show. If one changes an old row after the copy, Status and Cut over catch
+  it, and the fix is a full new copy. Copy data adds the trigger that
+  catches it to each insert-only table, one at a time, with a 5-second lock
+  timeout.
 - A failed copy starts again from the first table. Copy data doesn't resume
   from the tables it already copied.
 - While Copy data runs, its open transaction on Heroku stops vacuum from

@@ -15,6 +15,10 @@
 #      created to the role in RENDER_DATABASE_URL, the one the app logs in as.
 #   7. Stop Bucardo (and the watchdog).
 #
+# Before step 1 it refuses if Heroku changed a row that has no replication
+# key (an insert-only table, see keys.sh) after the copy: Bucardo couldn't
+# replicate that change.
+#
 # Getsafe saw ~15 minutes of "record not found" errors after switching before
 # replication had caught up; steps 2-3 exist to prevent that.
 set -euo pipefail
@@ -48,6 +52,16 @@ others="$(psql_src -c "
 if [ "$others" != 0 ]; then
   warn "$others other active session(s) of the app role on Heroku. Make sure writers are stopped."
   report "WARNING: $others other active Heroku session(s) at cutover start"
+fi
+
+# -------------------------------------- 0. old rows of insert-only tables
+# Writes have stopped, so no more can come. Before cutover.started: failing
+# here leaves nothing to undo.
+old_rows="$(old_row_changes)" || die "could not check Heroku for changes to rows without a replication key; retry cutover"
+if [ -n "$old_rows" ]; then
+  report "rows without a replication key that Heroku changed after the copy (table, operation, count, first):"
+  printf '%s\n' "$old_rows" | sed 's/^/  /' | tee -a "$REPORT"
+  die "$(old_row_changes_text "$old_rows"). Bucardo left running. Do NOT point the app at Render."
 fi
 
 # ------------------------------------------------------------- 1. indexes

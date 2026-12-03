@@ -66,6 +66,9 @@ ACTIONS: list[Action] = [
     Action("preflight", "Run preflight", "remote", "preflight.sh", read_only=True),
     # Changes Heroku's tables (adds a column), so it's confirmed like the
     # destructive steps.
+    # Which tables get their key without the backfill (keys.sh insert-only);
+    # web.py passes the tables. Only plans again: it changes nothing on Heroku.
+    Action("keys_insert_only", "Choose insert-only tables", "remote", "keys.sh", ("insert-only",)),
     Action("add_keys", "Add replication keys", "remote", "keys.sh", ("add", "--confirm"), destructive=True),
     Action("schema", "Load schema", "remote", "schema.sh"),
     # pg_dump | pg_restore of every table, then starts the sync (start_sync.sh).
@@ -229,7 +232,7 @@ class Engine:
         mid = ctx.migration["id"]
         if action and action.name == "preflight":
             await self.record_preflight(ctx, state)
-        if action and action.name in ("add_keys", "drop_keys") and ctx.data.get("started"):
+        if action and action.name in ("add_keys", "drop_keys", "keys_insert_only") and ctx.data.get("started"):
             # keys.sh plans again when it finishes, whatever happened, so the
             # runbook shows the SQL for the databases as they are now.
             await self.record_keys_plan(ctx)

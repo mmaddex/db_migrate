@@ -207,6 +207,8 @@ td.r, th.r { text-align: right; }
 .step-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; font-size: 13px; }
 .keys-list li { overflow-wrap: anywhere; }
 .keys-list .notice { margin-top: 4px; }
+.keys-list .insert-only { margin-top: 4px; }
+.keys-list label.check { display: inline-flex; gap: 6px; align-items: center; margin-right: 6px; }
 .sql-details > summary { font-size: 13px; }
 details.sql-details[open] > summary { margin-bottom: 8px; }
 

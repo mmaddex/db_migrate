@@ -136,10 +136,10 @@ RUN set -eux; \
 
 # Bucardo's control cluster, initialised and with Bucardo installed, so a
 # sandbox only has to start it. This is start_local.sh, the script a sandbox
-# runs at Start sync: there it finds the cluster and the bucardo database and
+# runs at Copy data: there it finds the cluster and the bucardo database and
 # just starts the server. It still creates them when they're missing, as
 # after Reset Render target drops the bucardo database. A Bucardo that won't
-# install fails this build instead of a migration's Start sync.
+# install fails this build instead of a migration's Copy data.
 #
 # `bucardo install` gives the local bucardo role a random password and saves
 # it in ~/.pgpass. The cluster takes unix-socket connections only, with trust

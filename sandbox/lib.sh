@@ -729,6 +729,38 @@ tables_with_rows() {
     ORDER BY 1" </dev/null
 }
 
+# Updates and deletes on Heroku, since the copy's snapshot, of rows without a
+# replication key: the rows of an insert-only table (keys.sh) from before its
+# key. Bucardo can't replicate those, so Render still has the rows as they
+# were. copy_data.sh puts a trigger on Heroku that logs them, and keeps the
+# snapshot's transaction list in $STATE_DIR/copy.snapshot; a logged change
+# whose transaction is visible in that snapshot is in the copy. Prints
+# "table<TAB>operation<TAB>count<TAB>first at", one line per table and
+# operation, nothing if there are none (or no insert-only tables). Returns 1
+# if Heroku can't be asked.
+old_row_changes() {
+  local snap exists
+  has_state copy.done || return 0
+  snap="$(cat "$STATE_DIR/copy.snapshot" 2>/dev/null || true)"
+  case "$snap" in ''|*[!0-9:,]*) return 0 ;; esac
+  exists="$(psql_src -c "SELECT to_regclass('bucardo.pgmigrate_old_row_changes') IS NOT NULL" </dev/null)" || return 1
+  [ "$exists" = t ] || return 0
+  psql_src -c "SET statement_timeout = '30s'" -c "
+    SELECT table_name, op, count(*),
+           to_char(min(at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC'
+    FROM bucardo.pgmigrate_old_row_changes
+    WHERE NOT pg_visible_in_snapshot(xid, '$snap'::pg_snapshot)
+    GROUP BY 1, 2 ORDER BY 1, 2" </dev/null
+}
+
+# What old_row_changes found, and what to do about it, as one line.
+old_row_changes_text() { # old_row_changes_text "<old_row_changes output>"
+  local n detail
+  n="$(printf '%s\n' "$1" | awk -F'\t' 'NF >= 4 {s += $3} END {print s + 0}')"
+  detail="$(printf '%s\n' "$1" | awk -F'\t' 'NF >= 4 {printf "%s%s: %s %s since %s", sep, $1, $3, $2, $4; sep = "; "}')"
+  printf '%s' "Heroku changed $n row(s) that have no replication key after the copy ($detail). These tables are insert-only (Replication keys), and Bucardo can't replicate an update or delete of a row without a key, so Render still has those rows as they were. Find what updates or deletes them (a cleanup or retention job?) and stop it until cutover, then run Reset Render target and Copy data to copy every table again"
+}
+
 # The initial copy is done when: Copy data (copy_data.sh) has copied every
 # table and started the sync, and every source table that has rows has at
 # least one row on the target. Returns 0 when it's done, 1 when it isn't, and

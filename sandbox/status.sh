@@ -249,6 +249,16 @@ if has_state sync.started; then case "$phase" in
     ;;
 esac; fi
 
+# Rows without a replication key (insert-only tables) that Heroku changed
+# after the copy: Bucardo can't replicate those, so Render is wrong until the
+# data is copied again. Not checked once cutover started: it refuses first.
+if [ $src_up = 1 ] && has_state copy.done && ! has_state cutover.started && ! has_state cutover.done; then
+  if old_rows="$(old_row_changes 2>/dev/null)" && [ -n "$old_rows" ]; then
+    healthy=false
+    ERRORS+=("$(old_row_changes_text "$old_rows")")
+  fi
+fi
+
 # ------------------------------------------------------------------- jobs
 jobs_json='[]'
 for f in "$JOB_DIR"/*.cmd; do

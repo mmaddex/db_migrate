@@ -17,10 +17,25 @@
 #                                          lines (preflight.sh relays them) and
 #                                          writes $ARTIFACT_DIR/keys/plan.json,
 #                                          add_keys.sql and drop_keys.sql
+#   keys.sh insert-only [TABLE...]         chooses the tables whose key is
+#                                          added without the backfill (none:
+#                                          clears the choice), then plans
 #   keys.sh add --confirm [--expect SHA]   runs add_keys.sql on Heroku
 #   keys.sh drop --confirm [--expect SHA]  runs drop_keys.sql on Heroku, then
 #                                          Render; only once Bucardo's triggers
 #                                          are gone (cleanup_source.sh)
+#
+# Insert-only: the backfill writes every row on Heroku once, which takes
+# hours and a lot of WAL on a large table. A table the app only inserts into
+# (a log, events) doesn't need it: Copy data copies the existing rows with
+# pg_dump, which needs no key, and Bucardo only needs keys on the rows that
+# change once its triggers are on. So a table chosen insert-only gets the
+# column, its default and the unique index, and its existing rows keep NULL.
+# The plan only does that if Heroku has counted no updates and no deletes on
+# the table (pg_stat_all_tables); otherwise it gets the backfill, with a
+# warning. Bucardo can't replicate an update or delete of a row without a
+# key, so Copy data watches those rows (see copy_data.sh). The column's
+# comment records the mode, so the plan knows it later.
 #
 # add and drop print every statement as it runs, with its result. With
 # --expect they run only if the SQL's sha256 is SHA, the hash of the SQL the
@@ -39,11 +54,15 @@ cmd="${1:-}"
 [ $# -gt 0 ] && shift
 EXPECT=""
 CONFIRM=0
+TABLES=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --confirm) CONFIRM=1; shift ;;
     --expect) EXPECT="${2:-}"; shift 2 || die "--expect needs a hash" ;;
-    *) die "unknown option $1" ;;
+    -*) die "unknown option $1" ;;
+    *)
+      [ "$cmd" = insert-only ] || die "unknown argument $1"
+      TABLES+=("$1"); shift ;;
   esac
 done
 case "$EXPECT" in *[!0-9a-f]*) die "--expect takes a sha256 hash" ;; esac
@@ -53,6 +72,8 @@ case "$EXPECT" in *[!0-9a-f]*) die "--expect takes a sha256 hash" ;; esac
 OUT="$ARTIFACT_DIR/keys"
 # The comment on every column this script adds; keys.sql finds them by it.
 KEY_MARKER='pg-migrate replication key'
+# The tables chosen insert-only (keys.sh insert-only), one per line.
+INSERT_ONLY_FILE="$OUT/insert_only.txt"
 write_service_file
 mkdir -p "$OUT"
 
@@ -63,7 +84,7 @@ catalog() { # catalog psql_src|psql_dst
 # Works out the plan from both databases and writes it to $OUT. Prints the
 # report lines.
 plan() {
-  local src dst dst_added='[]' nulls='{}' row t cond r add_sha='' drop_sha=''
+  local src dst dst_added='[]' nulls='{}' row t cond r add_sha='' drop_sha='' chosen
   SRC_MAJOR="$(server_major psql_src 2> >(redact >&2))" || die "could not read Heroku's server version"
   src="$(catalog psql_src 2> >(redact >&2))" || die "could not read Heroku's catalog"
   # Bucardo picks a unique index without checking its columns for NULLs, and a
@@ -93,9 +114,14 @@ EOF
   else
     warn "could not read Render's catalog; the removal SQL covers the keys found on Heroku"
   fi
+  chosen='[]'
+  if [ -s "$INSERT_ONLY_FILE" ]; then
+    chosen="$(jq -R -s -c 'split("\n") | map(select(length > 0))' "$INSERT_ONLY_FILE")" \
+      || die "could not read $INSERT_ONLY_FILE"
+  fi
   jq -n --argjson src "$src" --argjson dst_added "$dst_added" --argjson nulls "$nulls" \
     --argjson src_major "$SRC_MAJOR" --argjson min_major "$PG_MIN_MAJOR" \
-    --arg disk_warn_pct "$KEYS_DISK_WARN_PERCENT" \
+    --arg disk_warn_pct "$KEYS_DISK_WARN_PERCENT" --argjson insert_only "$chosen" \
     -f "$MIGRATE_HOME/keys.jq" >"$OUT/plan.tmp" || die "planning replication keys failed"
   jq -j '.add_sql' "$OUT/plan.tmp" >"$OUT/add_keys.sql"
   jq -j '.drop_sql' "$OUT/plan.tmp" >"$OUT/drop_keys.sql"
@@ -142,6 +168,36 @@ run_sql() { # run_sql <service> <label> <file>
 
 case "$cmd" in
   plan)
+    plan
+    ;;
+
+  insert-only)
+    acquire_lock
+    if has_state schema.done; then
+      die "the schema was already loaded into Render at $(state_time schema.done), so the keys can't change now"
+    fi
+    chosen=""
+    if [ ${#TABLES[@]} -gt 0 ]; then
+      plan >/dev/null
+      for name in "${TABLES[@]}"; do
+        # The name as the plan writes it, whether given quoted or not.
+        t="$(psql_src -c "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+                          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                          WHERE c.oid = to_regclass($(lit "$name"))" </dev/null 2> >(redact >&2))" \
+          || die "could not look up $name on Heroku"
+        [ -n "$t" ] || die "Heroku has no table $name"
+        jq -e --arg t "$t" '.tables[] | select(.table == $t and .manual == null)' "$OUT/plan.json" >/dev/null \
+          || die "$t doesn't need a replication key that keys.sh adds, so there's nothing to add without the backfill"
+        chosen="$chosen$t"$'\n'
+      done
+    fi
+    if [ -n "$chosen" ]; then
+      printf '%s' "$chosen" | sort -u >"$INSERT_ONLY_FILE"
+      log "insert-only: $(paste -sd' ' "$INSERT_ONLY_FILE")"
+    else
+      rm -f "$INSERT_ONLY_FILE"
+      log "insert-only: none; every table gets the backfill"
+    fi
     plan
     ;;
 
@@ -207,6 +263,6 @@ case "$cmd" in
     ;;
 
   *)
-    die "usage: keys.sh plan | add --confirm [--expect SHA] | drop --confirm [--expect SHA]"
+    die "usage: keys.sh plan | insert-only [TABLE...] | add --confirm [--expect SHA] | drop --confirm [--expect SHA]"
     ;;
 esac

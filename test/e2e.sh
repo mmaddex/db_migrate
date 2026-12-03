@@ -18,9 +18,10 @@
 # Flow: preflight (blocked by missing grant, then by tables without a key
 # Bucardo can use; PostGIS's spatial_ref_sys, which the app role can't put
 # triggers on, left out, and the SQL it shows for its custom SRID run on
-# Render) -> keys.sh add -> preflight passes -> schema -> copy_data
+# Render) -> keys.sh insert-only -> keys.sh add -> preflight passes -> schema -> copy_data
 # (Bucardo's triggers, one snapshot, pg_dump | pg_restore, then the sync)
-# -> reset_target -> copy_data failing on a table, then again -> build_indexes
+# -> an old row of the insert-only table changes -> reset_target -> copy_data
+# failing on a table, then again -> build_indexes
 # (detached job) -> watchdog restart test -> Render outage while Bucardo
 # starts, healed by start_sync, then by the watchdog -> writes during replication ->
 # status with a locked table -> cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
@@ -106,6 +107,7 @@ UPDATE public.orders SET status = 'paid' WHERE id = (SELECT min(id) FROM public.
 DELETE FROM public.orders WHERE id = (SELECT min(o.id) FROM public.orders o WHERE o.status = 'cancelled'
   AND NOT EXISTS (SELECT 1 FROM billing.invoices i WHERE i.order_id = o.id));
 INSERT INTO public.events (kind, payload) VALUES ('purchase', '{\"w\": true}');
+INSERT INTO public.page_views (path) VALUES ('/w/' || floor(random() * 1000)::int);
 INSERT INTO billing.invoices (order_id, amount_cents) SELECT max(id), 4242 FROM public.orders;
 UPDATE public.products SET price_cents = price_cents + 1 WHERE sku = 'SKU-' || (1 + floor(random() * 300))::int;
 INSERT INTO public.customer_tags (customer_id, tag) SELECT max(id), 'writer' FROM public.customers ON CONFLICT DO NOTHING;
@@ -231,6 +233,42 @@ set -e
 [ $rc -ne 0 ] && grep -q "KEYS_DISK_WARN_PERCENT must be a percentage like 5 or 2.5" <<<"$out" || { echo "$out"; fail "keys.sh accepted KEYS_DISK_WARN_PERCENT=5%"; }
 pass "KEYS_DISK_WARN_PERCENT=0 turns the free disk estimate into a warning; 5% is refused"
 
+step "keys.sh insert-only: a table the app only inserts into gets its key without the backfill"
+# page_views: no key, and only inserts. settings gets one update, so Heroku's
+# statistics rule it out.
+src -c "CREATE TABLE public.page_views (at timestamptz NOT NULL DEFAULT now(), path text NOT NULL)"
+src -c "INSERT INTO public.page_views (path) SELECT '/p/' || g FROM generate_series(1, 200) g"
+src -c "UPDATE public.settings SET value = value WHERE name = 'setting_1'"
+# A session's counts reach pg_stat_all_tables when it ends, a moment later.
+for _ in $(seq 1 20); do
+  [ "$(src -c "SELECT n_tup_upd FROM pg_stat_all_tables WHERE relid = 'public.settings'::regclass")" -gt 0 ] && break
+  sleep 0.5
+done
+set +e
+out="$(mig /opt/migrate/keys.sh insert-only public.nope 2>&1)"; rc=$?
+out2="$(mig /opt/migrate/keys.sh insert-only public.customer_tags 2>&1)"; rc2=$?
+set -e
+[ $rc -ne 0 ] && grep -q 'Heroku has no table public.nope' <<<"$out" || { echo "$out"; fail "keys.sh insert-only took a table Heroku doesn't have"; }
+[ $rc2 -ne 0 ] && grep -q "public.customer_tags doesn't need a replication key" <<<"$out2" \
+  || { echo "$out2"; fail "keys.sh insert-only took a table that has a key"; }
+out="$(mig /opt/migrate/keys.sh insert-only public.page_views settings 2>&1)" || { echo "$out"; fail "keys.sh insert-only failed"; }
+grep -q "^INFO: public.page_views: insert-only: its SQL adds the key without the backfill. Heroku has counted [0-9]* insert(s) and no updates or deletes on it since" <<<"$out" \
+  || { echo "$out"; fail "expected page_views to be insert-only"; }
+grep -q "^WARN: public.settings: chosen insert-only, but Heroku has counted [1-9][0-9]* update(s) and 0 delete(s) on it since .*, so its SQL fills the key on every row like the others$" <<<"$out" \
+  || { echo "$out"; fail "expected settings, which had an update, to get the backfill anyway"; }
+plan="$(mig cat /var/lib/migrate/artifacts/keys/plan.json)"
+[ "$(jq -r '[.tables[] | "\(.table)=\(.mode)"] | join(" ")' <<<"$plan")" = "public.audit_log=backfill public.page_views=insert-only public.settings=backfill" ] \
+  || fail "modes in plan.json: $(jq -c '[.tables[] | {table, mode}]' <<<"$plan")"
+[ "$(mig cat /var/lib/migrate/artifacts/keys/insert_only.txt | paste -sd' ' -)" = "public.page_views public.settings" ] || fail "insert_only.txt"
+add_sql="$(mig cat /var/lib/migrate/artifacts/keys/add_keys.sql)"
+grep -qF "'public.page_views', 'mig_id'" <<<"$add_sql" && fail "page_views's SQL has the backfill"
+grep -qxF 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS page_views_mig_id_key ON public.page_views (mig_id);' <<<"$add_sql" \
+  || fail "page_views's SQL has no unique index"
+grep -qF "'public.settings', 'mig_id'" <<<"$add_sql" || fail "settings's SQL has no backfill"
+sha="$(jq -r .add_sha <<<"$plan")"
+[ "$sha" = "$(mig sha256sum /var/lib/migrate/artifacts/keys/add_keys.sql | cut -d' ' -f1)" ] || fail "add_sha does not match add_keys.sql"
+pass "page_views insert-only; settings, which had an update, gets the backfill anyway"
+
 step "PostGIS's spatial_ref_sys: left out of the migration; preflight offers SQL for its custom SRID"
 # The stand-in (test/extensions) lives in public, and the platform's superuser
 # owns it: the app role can't put Bucardo's triggers on it.
@@ -274,7 +312,7 @@ for want in 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS audit_log_mig_id_key
             'VACUUM public.audit_log' \
             "NOTICE:  public.audit_log: 500 row(s) filled" "NOTICE:  public.settings: 51 row(s) filled" \
             "NOTICE:  public.audit_log: 0 row(s) the app updated during the backfill, now filled too" \
-            '=== Heroku: done' 'replication keys added to: public.audit_log, public.settings'; do
+            '=== Heroku: done' 'replication keys added to: public.audit_log, public.page_views, public.settings'; do
   grep -qF "$want" "${TMPDIR:-/tmp}/pgm-keys.txt" || fail "keys.sh add output lacks: $want"
 done
 for t in audit_log settings; do
@@ -286,6 +324,15 @@ done
 src -c "INSERT INTO public.audit_log (message) VALUES ('after keys')"
 [ "$(src -c "SELECT mig_id IS NOT NULL FROM public.audit_log WHERE message = 'after keys'")" = t ] || fail "new rows get no mig_id"
 pass "mig_id filled, unique, indexed; new rows get one from the default"
+grep -q 'public.page_views: .*row(s)' "${TMPDIR:-/tmp}/pgm-keys.txt" && fail "keys.sh add filled page_views, which is insert-only"
+[ "$(src -c "SELECT count(*) - count(mig_id) FROM public.page_views")" = 200 ] || fail "page_views's old rows got a mig_id"
+[ "$(src -c "SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.page_views_mig_id_key'::regclass")" = t ] \
+  || fail "page_views_mig_id_key is not valid"
+[ "$(src -c "SELECT col_description('public.page_views'::regclass, attnum) LIKE 'pg-migrate replication key, insert-only:%' FROM pg_attribute WHERE attrelid = 'public.page_views'::regclass AND attname = 'mig_id'")" = t ] \
+  || fail "page_views.mig_id isn't marked insert-only"
+src -c "INSERT INTO public.page_views (path) VALUES ('/after-keys')"
+[ "$(src -c "SELECT mig_id IS NOT NULL FROM public.page_views WHERE path = '/after-keys'")" = t ] || fail "new page_views rows get no mig_id"
+pass "page_views: no backfill, old rows keep NULL, new rows get a mig_id"
 mig /opt/migrate/keys.sh add --confirm 2>&1 | grep -q 'no table needs a replication key' || fail "keys.sh add is not idempotent"
 pass "rerun is a no-op"
 
@@ -302,6 +349,8 @@ step "preflight passes"
 out="$(mig /opt/migrate/preflight.sh 2>&1)" || { echo "$out"; fail "preflight should pass"; }
 grep -q 'INFO:.*public.audit_log has no primary key; Bucardo will use the replication key pg-migrate added, public.audit_log_mig_id_key (mig_id)' <<<"$out" \
   || { echo "$out"; fail "expected audit_log to be keyed by mig_id"; }
+grep -q 'INFO:.*public.page_views has no primary key; Bucardo will use the replication key pg-migrate added, public.page_views_mig_id_key (mig_id), added insert-only' <<<"$out" \
+  || { echo "$out"; fail "expected page_views to be keyed by its insert-only mig_id"; }
 grep -q "WARN: *invalid index(es) on Heroku, left by a failed CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY: public.orders_status_uq\. " <<<"$out" \
   || { echo "$out"; fail "expected a warning about the invalid index on Heroku"; }
 for w in "password" "heroku_ext" "materialized views"; do
@@ -341,7 +390,7 @@ grep -q "with pg_dump $want_dump\$" "${TMPDIR:-/tmp}/pgm-schema.txt" || fail "sc
 n_def="$(mig cat /var/lib/migrate/artifacts/schema/indexes.sql | grep -c '^CREATE')"
 [ "$n_def" -ge 10 ] || fail "expected >= 10 deferred indexes, got $n_def"
 kept="$(mig cat /var/lib/migrate/artifacts/schema/indexes_kept.txt)"
-for i in public.customers_external_ref_idx public.audit_log_mig_id_key public.customer_tags_uq public.settings_mig_id_key; do
+for i in public.customers_external_ref_idx public.audit_log_mig_id_key public.customer_tags_uq public.page_views_mig_id_key public.settings_mig_id_key; do
   grep -qx "$i" <<<"$kept" || fail "$i not kept in the schema"
   [ "$(dst -c "SELECT count(*) FROM pg_indexes WHERE schemaname || '.' || indexname = '$i'")" = 1 ] || fail "kept index $i missing on target"
 done
@@ -430,6 +479,21 @@ mig grep -q 'leaving out public.spatial_ref_sys: an extension owns it' /var/lib/
 ! mig grep -q 'copying public.spatial_ref_sys' /var/lib/migrate/logs/migrate.log || fail "copy_data copied spatial_ref_sys, which PostGIS owns"
 pass "Bucardo and copy_data left out public.spatial_ref_sys"
 
+step "an update or delete on Heroku of a row without a replication key: status reports it"
+mig grep -q 'insert-only tables: public.page_views\.' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't watch page_views's old rows"
+[ "$(src -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.page_views'::regclass AND tgname = 'bucardo_pgmigrate_old_rows'")" = 1 ] \
+  || fail "no trigger on Heroku watches page_views's old rows"
+[ "$(dst -c "SELECT count(*) FROM public.page_views WHERE mig_id IS NULL")" = 200 ] || fail "page_views's old rows didn't reach Render as they are"
+mig /opt/migrate/status.sh --json | jq -e 'all(.errors[]; contains("no replication key") | not)' >/dev/null \
+  || fail "status reports changed rows without a key before any changed"
+src -c "DELETE FROM public.page_views WHERE ctid = (SELECT ctid FROM public.page_views WHERE mig_id IS NULL ORDER BY path LIMIT 1)"
+src -c "UPDATE public.page_views SET path = path || '?' WHERE ctid = (SELECT ctid FROM public.page_views WHERE mig_id IS NULL ORDER BY path LIMIT 1)"
+st="$(mig /opt/migrate/status.sh --json)"
+jq -e '(.healthy | not) and any(.errors[]; startswith("Heroku changed 2 row(s) that have no replication key after the copy (public.page_views: 1 DELETE since ")
+       and contains("; public.page_views: 1 UPDATE since "))' >/dev/null <<<"$st" \
+  || { jq -c '{healthy, errors}' <<<"$st"; fail "status didn't report the changed rows without a key"; }
+pass "status reports the delete and the update Bucardo can't replicate; Reset and Copy data follow"
+
 step "reset_target.sh returns Render to the post-schema state"
 stop_writer
 set +e; mig /opt/migrate/reset_target.sh >/dev/null 2>&1; rc=$?; set -e
@@ -471,6 +535,9 @@ out="$(mig /opt/migrate/copy_data.sh 2>&1)" || { printf '%s\n' "$out"; fail "cop
 grep -q 'data already copied' <<<"$out" || { printf '%s\n' "$out"; fail "copy_data.sh didn't skip the copy once the data was copied"; }
 pass "copy_data.sh and start_sync.sh are idempotent once the data is copied"
 wait_phase copied 300
+mig /opt/migrate/status.sh --json | jq -e 'all(.errors[]; contains("no replication key") | not)' >/dev/null \
+  || fail "status still reports rows without a key changed before this copy"
+pass "the new copy has the rows that changed before it"
 mig /opt/migrate/status.sh >"${TMPDIR:-/tmp}/pgm-status.txt"; head -n 14 "${TMPDIR:-/tmp}/pgm-status.txt"
 if [ "$E2E_SUPERUSER" = yes ]; then
   # reset_target truncated the tables; the grants survive it.
@@ -480,8 +547,8 @@ fi
 # The keys Bucardo chose for the tables without a primary key.
 goat="$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "
   SELECT schemaname || '.' || tablename || '=' || pkey FROM bucardo.goat
-  WHERE tablename IN ('audit_log', 'customer_tags', 'settings') ORDER BY 1" | paste -sd' ' -)"
-[ "$goat" = "public.audit_log=mig_id public.customer_tags=customer_id|tag public.settings=mig_id" ] \
+  WHERE tablename IN ('audit_log', 'customer_tags', 'page_views', 'settings') ORDER BY 1" | paste -sd' ' -)"
+[ "$goat" = "public.audit_log=mig_id public.customer_tags=customer_id|tag public.page_views=mig_id public.settings=mig_id" ] \
   || fail "Bucardo's keys for the tables without a primary key: $goat"
 pass "Bucardo keys: $goat"
 
@@ -792,7 +859,7 @@ grep -qF 'replication keys removed from Heroku and Render' "${TMPDIR:-/tmp}/pgm-
 for side in src dst; do
   [ "$($side -c "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname IN ('public','billing') AND a.attname = 'mig_id' AND NOT a.attisdropped")" = 0 ] \
     || fail "mig_id columns remain ($side)"
-  [ "$($side -c "SELECT count(*) FROM pg_class WHERE relname IN ('audit_log_mig_id_seq','audit_log_mig_id_key','settings_mig_id_seq','settings_mig_id_key')")" = 0 ] \
+  [ "$($side -c "SELECT count(*) FROM pg_class WHERE relname IN ('audit_log_mig_id_seq','audit_log_mig_id_key','page_views_mig_id_seq','page_views_mig_id_key','settings_mig_id_seq','settings_mig_id_key')")" = 0 ] \
     || fail "mig_id sequences or indexes remain ($side)"
 done
 src -c "INSERT INTO public.audit_log (message) VALUES ('after drop')" || fail "insert on Heroku failed after the drop"

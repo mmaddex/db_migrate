@@ -439,14 +439,38 @@ function sqlBlock(key, summary, sql) {
     <summary>${esc(summary)}</summary><pre class="sql">${esc(sql)}</pre></details>`;
 }
 
+// Insert-only choices not saved yet, by migration: the 4-second refresh
+// redraws the step, and the boxes keep what was ticked.
+const insertOnlyDraft = {};
+
+// Insert-only (keys.sh insert-only): a table the app only inserts into can
+// get its key without the backfill, if Heroku has counted no updates or
+// deletes on it.
+function insertOnlyChoice(v, t, kp, canChoose) {
+  if (t.manual) return '';
+  const n = (x, word) => `${fmtNum(x || 0)} ${word}${x === 1 ? '' : 's'}`;
+  const counts = t.updates == null || t.deletes == null ? 'Heroku has no statistics on it.'
+    : `Heroku has counted ${n(t.inserts, 'insert')}, ${n(t.updates, 'update')} and ${n(t.deletes, 'delete')} on it ${esc(kp.stats_since || '')}.`;
+  const draft = insertOnlyDraft[v.id];
+  const fixed = t.mode === 'insert-only' && !t.chosen;  // set up insert-only already (its column's comment)
+  const checked = fixed || (draft ? draft.includes(t.table) : !!t.chosen);
+  let note = '';
+  if (t.chosen && t.mode !== 'insert-only') {
+    note = '<div class="notice warn">Chosen insert-only, but it has updates or deletes, so the SQL fills the key on every row anyway: Bucardo can\'t replicate an update or delete of a row without a key.</div>';
+  }
+  return `<div class="insert-only"><label class="check"><input type="checkbox" data-insert-only="${esc(t.table)}"
+      ${checked ? 'checked' : ''} ${canChoose && !fixed ? '' : 'disabled'}> Insert-only: add the key without the backfill</label>
+    <span class="faint">${counts}</span>${note}</div>`;
+}
+
 // Tables without a key Bucardo can use (keys.sh's plan, from preflight).
-function keysTableList(tables) {
+function keysTableList(tables, choice = null) {
   return `<ul class="plain keys-list">${tables.map((t) => {
     const notes = [];
     if (t.manual) notes.push(`No SQL for this one: ${esc(t.manual)}.`);
     else {
       if (!t.owner_ok) notes.push('The Heroku role doesn\'t own it, so its owner must run the SQL.');
-      if ((t.update_triggers || []).length) {
+      if ((t.update_triggers || []).length && t.mode !== 'insert-only') {
         notes.push(`The backfill updates every row once, which fires its UPDATE trigger${t.update_triggers.length > 1 ? 's' : ''}
           <span class="mono">${esc(t.update_triggers.join(', '))}</span> for each row. Check they don't change data.`);
       }
@@ -454,7 +478,7 @@ function keysTableList(tables) {
     const size = [t.rows ? `~${fmtNum(t.rows)} rows` : '', t.size || '',
       t.disk_needed ? `needs up to ${t.disk_needed} free` : ''].filter(Boolean).join(', ');
     return `<li><span class="mono">${esc(t.table)}</span>: ${esc(t.reason)}${size ? ` <span class="faint">(${esc(size)})</span>` : ''}
-      ${notes.map((n) => `<div class="notice warn">${n}</div>`).join('')}</li>`;
+      ${notes.map((n) => `<div class="notice warn">${n}</div>`).join('')}${choice ? choice(t) : ''}</li>`;
   }).join('')}</ul>`;
 }
 
@@ -486,17 +510,27 @@ function keysSteps(v, running, cleanupDone) {
         : 'every table'} using keys pg-migrate added. They were removed after cutover (Remove replication keys).`;
     } else if (!need.length) {
       out.add.desc = added.length
-        ? `Bucardo uses the key${added.length > 1 ? 's' : ''} pg-migrate added: ${added.map((a) => `<span class="mono">${esc(a.table)}.${esc(a.col)}</span>`).join(', ')}.
-           Load schema copies ${added.length > 1 ? 'them' : 'it'} to Render.`
+        ? `Bucardo uses the key${added.length > 1 ? 's' : ''} pg-migrate added: ${added.map((a) => `<span class="mono">${esc(a.table)}.${esc(a.col)}</span>${a.insert_only ? ' (insert-only)' : ''}`).join(', ')}.
+           Load schema copies ${added.length > 1 ? 'them' : 'it'} to Render.${added.some((a) => a.insert_only)
+             ? ' Rows from before an insert-only key have none: Copy data copies them as they are, and status reports any update or delete of one, which Bucardo can\'t replicate.' : ''}`
         : 'Every table has a key Bucardo can use.';
     } else {
       out.add.desc = `Bucardo needs a primary key or a unique index on every table, and ${need.length === 1 ? 'this table has' : `these ${need.length} tables have`}
         none it can use:`;
-      out.add.body = keysTableList(need) + (auto.length ? `
+      const canChoose = running && !mk['schema.done'] && !v.active_job;
+      const backfill = auto.filter((t) => t.mode !== 'insert-only');
+      out.add.body = keysTableList(need, (t) => insertOnlyChoice(v, t, kp, canChoose)) + (auto.length ? `
+        <p class="hint">Insert-only suits a table the app only inserts into, like a log or events: the backfill writes
+          every row once, which on a large table takes hours and a lot of WAL on Heroku. Its existing rows keep a
+          <code>NULL</code> key instead. Copy data copies them anyway (it needs no key), and new rows get one. Bucardo
+          can't replicate an update or delete of a row without a key, so Copy data has Heroku log any, status reports
+          them, and cutover refuses: then stop what changes them and copy again. Saving plans the SQL again.</p>
+        <div class="btn-row"><button class="btn btn-sm btn-secondary" type="button" data-keys-insert-only
+          ${canChoose ? '' : 'disabled'}>Save insert-only choice</button></div>
         <p class="step-desc">The SQL gives ${auto.length === 1 ? 'it' : 'each'} a key without locking the table: a <code>bigint</code> column
-          <code>${esc(col)}</code> with a sequence default, filled in batches of 100 pages that pause as long as each batch
-          took, with a <code>VACUUM</code> after each tenth of the table, and a unique index built with
-          <code>CREATE INDEX CONCURRENTLY</code>. Load schema then copies the column, its default and the index to Render.</p>
+          <code>${esc(col)}</code> with a sequence default${backfill.length ? `, filled in batches of 100 pages that pause as long as each batch
+          took, with a <code>VACUUM</code> after each tenth of the table${backfill.length < auto.length ? ' (except on insert-only tables)' : ''}` : ' (insert-only: not filled on existing rows)'},
+          and a unique index built with <code>CREATE INDEX CONCURRENTLY</code>. Load schema then copies the column, its default and the index to Render.</p>
         ${kp.disk_needed && kp.disk_warn !== false ? `<div class="notice warn">Heroku needs up to about ${esc(kp.disk_needed)} of free disk for this,
           plus room for the WAL it writes. ${kp.database_size ? `The database is ${esc(kp.database_size)}: check` : 'Check'} that the
           Heroku plan's storage limit (<code>heroku pg:info</code>) leaves room for both.</div>` : ''}
@@ -661,6 +695,27 @@ function drawSteps(id, v) {
     () => runAction(id, b.dataset.action, { force: b.dataset.force === '1' })));
   $('#d-steps').querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click',
     () => copyText(stepSql[b.dataset.copy] || '')));
+  const ticked = () => [...$('#d-steps').querySelectorAll('input[data-insert-only]:checked:not(:disabled)')]
+    .map((c) => c.dataset.insertOnly);
+  $('#d-steps').querySelectorAll('input[data-insert-only]').forEach((c) => c.addEventListener('change', () => {
+    insertOnlyDraft[id] = ticked();
+  }));
+  $('#d-steps').querySelectorAll('[data-keys-insert-only]').forEach((b) => b.addEventListener('click',
+    () => chooseInsertOnly(id, ticked())));
+}
+
+// Saves the insert-only choice in the sandbox (keys.sh insert-only), which
+// plans the SQL again.
+async function chooseInsertOnly(id, tables) {
+  try {
+    const job = await api('POST', `/api/migrations/${id}/actions/keys_insert_only`, { tables });
+    delete insertOnlyDraft[id];
+    selectedJob = job.id;
+    logState = { job: null, offset: 0 };
+    toast(`Started: ${job.label}`);
+    const fresh = await api('GET', `/api/migrations/${id}`);
+    if ($('#d-steps')) drawDetail(id, fresh);
+  } catch (e) { toast(e.message, 'bad'); }
 }
 
 async function copyText(text) {
@@ -994,7 +1049,7 @@ function keysConfirm(action, plan) {
   if (action === 'add_keys') {
     return { wide: true, expect: plan.add_sha, title: 'Add replication keys on Heroku',
       body: `<p>Runs this SQL on Heroku with the migration's credentials. It adds a column to each table and fills it
-        in batches, then builds a unique index without locking the table. Each statement and its result appear under
+        in batches (not on insert-only tables), then builds a unique index without locking the table. Each statement and its result appear under
         Activity; preflight runs again afterwards.</p><pre class="sql">${esc(plan.add_sql)}</pre>` };
   }
   return { wide: true, expect: plan.drop_sha, title: 'Remove replication keys',

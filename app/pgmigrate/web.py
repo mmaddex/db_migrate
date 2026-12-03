@@ -308,6 +308,18 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
             if b.get("expect") != sha:
                 return err(409, "the SQL changed since this page showed it: review it again, then retry")
             data = {"args": ["--expect", sha]}
+        if a.name == "keys_insert_only":
+            # The tables to add a key to without the backfill, from those the
+            # plan says keys.sh can add one to; none clears the choice.
+            tables = b.get("tables")
+            if not isinstance(tables, list) or not all(isinstance(t, str) for t in tables):
+                return err(400, "tables must be a list of table names")
+            plan = m.get("keys_plan") or {}
+            known = {t.get("table") for t in plan.get("tables") or [] if isinstance(t, dict) and not t.get("manual")}
+            unknown = sorted(set(tables) - known)
+            if unknown:
+                return err(409, f"no replication key to add to {', '.join(unknown)}: run preflight to check again")
+            data = {"args": sorted(set(tables))}
         if a.name == "create_sandbox" and m.get("torn_down_at") and await store.has_job(m["id"], *SYNC_ACTIONS):
             # Torn down after a sync means after cutover and Clean up Heroku: the
             # app may be live on Render, and a new sandbox's steps could copy over it.

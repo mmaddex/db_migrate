@@ -125,6 +125,42 @@ Before you run it:
 Partitioned tables, partitions and tables that use inheritance get no SQL.
 Give them a key by hand.
 
+#### Insert-only tables
+
+The backfill is the slow, heavy part: it writes every row once, with the WAL
+and follower lag that brings. A table the app only inserts into, such as an
+event or page-view log, can skip it. Tick **Insert-only** next to the table
+and **Save insert-only choice** (`keys.sh insert-only TABLE...`) before you
+run the SQL. The table then gets the column, the sequence default and the
+unique index, but no backfill:
+
+- New rows get a key from the default. Rows from before keep a NULL key.
+- Copy data copies those rows as they are, like every other row.
+- Bucardo can't replicate an update or a delete of a row without a key: its
+  trigger logs the row by key, and a NULL key matches nothing on Render. So
+  Copy data puts one more trigger on each insert-only table on Heroku. It
+  logs any update or delete of a row with a NULL key, in Bucardo's schema on
+  Heroku, which the cleanup drops.
+
+pg-migrate only takes the choice for a table Heroku's statistics show with no
+updates and no deletes since they were last reset (the step shows the counts
+and the date). Otherwise the step warns and the table gets the backfill like
+the others. The counts tell what happened, not what the app will do: a
+monthly cleanup job that hasn't run since the reset doesn't show. Choose a
+table only when you know nothing updates or deletes its rows.
+
+If something does change an old row after the copy, Status shows **Needs
+attention** with the table, the operation, the count and the time of the
+first one, and Cut over refuses to run. Render still has those rows as they
+were before the change. Find what changes them and stop it until cutover,
+then **Reset Render target** and **Copy data** to copy every table again.
+Changes made before the copy's snapshot are already in the copy and aren't
+reported.
+
+The choice is recorded in the column's comment, so it survives preflight
+reruns. To change it after you ran the SQL, and before **Load schema**,
+remove the key (**Remove replication keys**) and add it again.
+
 ## 2. Copy and replicate
 
 1. **Freeze schema migrations** on the Heroku app until cutover. DDL is not
@@ -138,6 +174,10 @@ Give them a key by hand.
      after the triggers went on.
    - It starts Bucardo, which replays the changes made during the copy and
      then keeps replicating.
+
+   If a table has a replication key added insert-only, Copy data first puts
+   a trigger on it on Heroku that logs any update or delete of a row without
+   a key (see [Insert-only tables](#insert-only-tables)).
 
    Status shows `Copying` and how many tables are copied, then `Copied`. If
    the step fails, its log names the table and the error. Fix the cause, then
@@ -241,7 +281,10 @@ migration. Each migration gets its own sandbox.
    running. For a table, investigate with **Exact row counts**. For an index,
    a schema migration probably ran on Heroku after Load schema: on Render,
    build each index it lists as missing with `CREATE INDEX CONCURRENTLY` and
-   the definition it shows, and drop each one Heroku doesn't have. For an
+   the definition it shows, and drop each one Heroku doesn't have. If it
+   says Heroku changed rows that have no replication key, see
+   [Insert-only tables](#insert-only-tables): Render is missing those
+   changes, and only a new copy brings them. For an
    index it lists as invalid, run **Build indexes** again, which drops and
    rebuilds it. If Load schema didn't defer that index, Build indexes only
    drops it: build it as above. You can turn Heroku writes back on while you
@@ -406,6 +449,15 @@ are in `sandbox/`.
   for example by lowering your app's pool size or scaling down a process
   type that holds idle connections, then run Copy data again. See
   [future-work.md](future-work.md).
+- **Status says Heroku changed rows that have no replication key.** A row
+  from before the key was added to an insert-only table was updated or
+  deleted after the copy. Bucardo can't replicate that, so Render still has
+  the row as it was. Find what changes those rows (a cleanup or retention
+  job?) and stop it until cutover, then run **Reset Render target** and
+  **Copy data**. If the table isn't insert-only after all, it needs the
+  backfill, which only works before Load schema: **Clean up Heroku**,
+  **Remove replication keys**, then start a new migration and add the keys
+  again without ticking the table.
 - **The web app was redeployed mid-step.** Nothing to do: the job resumes
   and its log says so.
 - **A script in the image is wrong.** Fix it in `sandbox/`, deploy, rebuild
