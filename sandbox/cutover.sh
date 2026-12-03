@@ -55,10 +55,18 @@ fi
 # two sides only when it ran. An index a schema migration created on Heroku
 # since then would be missing on Render; one it dropped would be left over.
 # Checked before waiting for replication, which can't change the answer, and
-# before cutover.started, so failing here leaves nothing to undo.
+# before cutover.started, so failing here leaves nothing to undo. Indexes
+# invalid on Heroku are left out: pg_dump doesn't dump them.
 log "comparing indexes on Heroku and Render"
-list_indexes psql_src >"$WORK_DIR/.idx.src"
-list_indexes psql_dst >"$WORK_DIR/.idx.dst"
+ignored="$(invalid_indexes psql_src)"
+while IFS= read -r idx; do
+  [ -n "$idx" ] || continue
+  report "  ignored   index $idx  invalid on Heroku, so pg_dump left it out; not compared"
+done <<EOF
+$ignored
+EOF
+compared_indexes psql_src >"$WORK_DIR/.idx.src"
+compared_indexes psql_dst >"$WORK_DIR/.idx.dst"
 n_src="$(grep -c . "$WORK_DIR/.idx.src" || true)"
 n_dst="$(grep -c . "$WORK_DIR/.idx.dst" || true)"
 missing="$(LC_ALL=C comm -23 "$WORK_DIR/.idx.src" "$WORK_DIR/.idx.dst")"

@@ -286,14 +286,49 @@ list_indexes() {
     WHERE n.nspname = ANY ($(schemas_sql))" | LC_ALL=C sort
 }
 
-# Invalid indexes on Render in the configured schemas, left by a failed or
-# interrupted CREATE INDEX CONCURRENTLY, as quoted schema.index names.
+# Invalid indexes in the configured schemas, left by a failed or interrupted
+# CREATE INDEX CONCURRENTLY (or REINDEX CONCURRENTLY), or still being built
+# by one, as quoted schema.index names sorted like list_indexes. $1 is
+# psql_dst (the default) or psql_src.
 invalid_indexes() {
-  psql_dst -c "
+  "${1:-psql_dst}" -c "
     SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname)
     FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE NOT i.indisvalid AND n.nspname = ANY ($(schemas_sql))
-    ORDER BY 1"
+    WHERE NOT i.indisvalid AND n.nspname = ANY ($(schemas_sql))" | LC_ALL=C sort
+}
+
+# The indexes Build indexes and Cut over compare: list_indexes without the
+# ones invalid on Heroku. pg_dump leaves those out, so Render never gets them,
+# and Heroku's queries don't use them either. They're left out on both sides,
+# so a copy someone built on Render isn't reported as extra. $1 is psql_src
+# or psql_dst.
+compared_indexes() {
+  local all ignored
+  all="$(list_indexes "$1")" || return 1
+  ignored="$(invalid_indexes psql_src)" || return 1
+  LC_ALL=C comm -23 <(printf '%s\n' "$all") <(printf '%s\n' "$ignored") | grep . || true
+}
+
+# Splits CREATE INDEX statements, one per line in file $1 (as indexes.sql
+# has them), into one file per table in directory $2, each with that table's
+# statements in their original order. sort lists the files in the order
+# their tables first appear. Build indexes runs the files in parallel and
+# each file's statements one after another: two builds on one table deadlock.
+group_index_statements() {
+  perl -e '
+    my ($in, $dir) = @ARGV;
+    my $ident = qr/(?:"(?:[^"]|"")*"|[^\s."(]+)/;
+    my (%file, $n);
+    open my $f, "<", $in or die "$in: $!\n";
+    while (my $s = <$f>) {
+      next unless $s =~ /\S/;
+      $s =~ /^CREATE (?:UNIQUE )?INDEX (?:CONCURRENTLY )?(?:IF NOT EXISTS )?$ident ON (?:ONLY )?($ident\.$ident) /
+        or die "no table in: $s";
+      $file{$1} //= sprintf "%s/%06d.sql", $dir, $n++;
+      open my $o, ">>", $file{$1} or die "$file{$1}: $!\n";
+      print $o $s;
+      close $o;
+    }' "$1" "$2"
 }
 
 # SELECT of the unique indexes Bucardo uses as keys: for each table in

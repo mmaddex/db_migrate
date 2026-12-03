@@ -218,9 +218,21 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
    database was unreachable as Bucardo started.
 4. **Build indexes** creates every deferred index `CONCURRENTLY` on Render
    after the copy. Getsafe measured more than 100x faster copies this way.
+   - Bucardo keeps replicating during the build, and the new indexes
+     include the rows it writes.
+   - It first waits for any index build on Render that it didn't start,
+     such as one left running when an earlier run's job died. Render keeps
+     building after its client is gone.
+   - With `--jobs N`, it builds N tables at once, and each table's indexes
+     one after another.
+   - It checks that Render has every index Heroku has, all valid. It leaves
+     out indexes that are invalid on Heroku, which `pg_dump` doesn't dump.
+     Preflight warns about those.
 5. **Cutover**, after Heroku writes stop, does seven things:
    - requires Render to have the same indexes as Heroku, all valid, which
-     catches a schema migration that ran on Heroku during replication;
+     catches a schema migration that ran on Heroku during replication.
+     Indexes that are invalid on Heroku are left out, and the report lists
+     them;
    - waits for a sync that started after the stop;
    - requires exact row counts to match on every table;
    - sets sequences;
@@ -383,6 +395,18 @@ all of these.
 
 ## What testing taught us
 
+- **Two concurrent index builds on one table deadlock.** The second waits
+  for the table lock. Before the first can finish, it waits for every older
+  transaction, the second's included. Postgres then cancels the first, after
+  its scan is done. `build_indexes.sh --jobs N` therefore runs each table's
+  indexes one after another.
+- **Index builds outlive their client.** If the job running
+  `CREATE INDEX CONCURRENTLY` dies, Render keeps building. Dropping that
+  index or running `ANALYZE` on its table deadlocks with the build in the
+  same way, so `build_indexes.sh` waits for builds it didn't start.
+- **Invalid indexes on Heroku.** `pg_dump` leaves out an index that a failed
+  `CREATE INDEX CONCURRENTLY` left invalid, so the index checks leave it
+  out too. Otherwise Build indexes and Cut over could never pass.
 - **Generated columns.** Bucardo 5.6.0 puts generated columns in its COPY
   column list, which Postgres rejects. `start_sync.sh` adds a `customcols`
   clause listing only the ordinary columns.

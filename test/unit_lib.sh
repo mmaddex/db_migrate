@@ -94,6 +94,27 @@ echo "bash $BASH_VERSION"
   check "lit"   "'it''s'" "$(lit "it's")"
   check "ident" '"a""b"'  "$(ident 'a"b')"
 
+  # group_index_statements: one file per table, in first-seen order, each
+  # with its table's statements in order. Builds on one table must not run
+  # at once (they deadlock).
+  cat >"$T/stmts.sql" <<'EOF'
+CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_a_idx ON public.orders USING btree (a);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "odd ON name" ON "my.schema"."Tab le" USING btree (x);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_b_idx ON public.orders USING btree (b);
+CREATE INDEX IF NOT EXISTS parent_idx ON ONLY public.parent USING btree (k);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ordersx_idx ON public.ordersx USING btree (a);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "Tab_le_y" ON "my.schema"."Tab le" USING gin (y);
+EOF
+  mkdir "$T/groups"
+  group_index_statements "$T/stmts.sql" "$T/groups"
+  groups="$(for f in $(find "$T/groups" -name '*.sql' | sort); do sed -E 's/^CREATE .*INDEX (CONCURRENTLY )?IF NOT EXISTS ("[^"]*"|[^ ]+) .*/\2/' "$f" | paste -sd' ' -; done)"
+  check "index statements grouped by table" \
+    "$(printf '%s\n' 'orders_a_idx orders_b_idx' '"odd ON name" "Tab_le_y"' 'parent_idx' 'ordersx_idx')" "$groups"
+  printf 'CREATE INDEX nope;\n' >"$T/bad.sql"
+  group_index_statements "$T/bad.sql" "$T/groups" 2>/dev/null && v=accepted || v=refused
+  check "statement without a table refused" refused "$v"
+
   # pick_client_major SRC DST MAJOR...: the pg_dump to use.
   majors=(14 15 16 17 18)
   check "client: target's major"          17 "$(pick_client_major 14 17 "${majors[@]}")"

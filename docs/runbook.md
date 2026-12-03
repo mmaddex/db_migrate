@@ -132,6 +132,10 @@ Give them a key by hand.
    initial copy is done, then `Copied`.
 3. **Build indexes.** It can take hours on a large database. It runs detached
    in the sandbox, so redeploying or restarting the app doesn't stop it.
+   If the sandbox dies mid-build, Render keeps building the current index.
+   When you run the step again, it waits for that build (its log says
+   `waiting for an index build this run didn't start` and gives the
+   `pg_cancel_backend` call that stops it), then continues.
    The phase becomes `Replicating`.
 4. **More actions > Fetch artifacts** saves the schema dumps and reports as a
    download.
@@ -195,7 +199,8 @@ migration. Each migration gets its own sandbox.
 3. Optional: **More actions > Snapshot sandbox**.
 4. **Cut over.** The dialog asks you to confirm the two steps above and type
    the migration name. The step does seven things:
-   - checks that Render has the same indexes as Heroku, all valid;
+   - checks that Render has the same indexes as Heroku, all valid, leaving
+     out (and listing as `ignored`) any that are invalid on Heroku;
    - waits for replication;
    - compares exact row counts on every table;
    - sets sequences;

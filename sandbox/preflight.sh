@@ -303,6 +303,9 @@ mviews="$(psql_src -c "
 lobs="$(psql_src -c "SELECT count(*) FROM pg_largeobject_metadata")"
 [ "$lobs" = 0 ] || warning "$lobs large object(s) exist on Heroku; large objects are NOT migrated"
 
+heroku_invalid="$(invalid_indexes psql_src | paste -sd, - | sed 's/,/, /g')"
+[ -z "$heroku_invalid" ] || warning "invalid index(es) on Heroku, left by a failed CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY: $heroku_invalid. Queries don't use them, though a unique one can still reject rows. pg_dump leaves them out, so Render won't have them, and Build indexes and Cut over leave them out of their index checks. To keep one, rebuild it on Heroku before Load schema (DROP INDEX CONCURRENTLY, then CREATE INDEX CONCURRENTLY); otherwise drop it"
+
 gencols="$(psql_src -c "
   SELECT string_agg(DISTINCT quote_ident(n.nspname)||'.'||quote_ident(c.relname), ', ')
   FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace

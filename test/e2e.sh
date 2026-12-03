@@ -224,10 +224,21 @@ pass "mig_id filled, unique, indexed; new rows get one from the default"
 mig /opt/migrate/keys.sh add --confirm 2>&1 | grep -q 'no table needs a replication key' || fail "keys.sh add is not idempotent"
 pass "rerun is a no-op"
 
+# An index a failed CREATE INDEX CONCURRENTLY left invalid on Heroku, as a
+# schema migration can. pg_dump leaves it out, so Render never gets it: the
+# index checks in Build indexes and Cut over must ignore it.
+if src -c "CREATE UNIQUE INDEX CONCURRENTLY orders_status_uq ON public.orders (status)" 2>/dev/null; then
+  fail "a unique index on orders.status should fail to build on Heroku"
+fi
+[ "$(src -c "SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.orders_status_uq'::regclass")" = f ] \
+  || fail "public.orders_status_uq is not invalid on Heroku"
+
 step "preflight passes"
 out="$(mig /opt/migrate/preflight.sh 2>&1)" || { echo "$out"; fail "preflight should pass"; }
 grep -q 'INFO:.*public.audit_log has no primary key; Bucardo will use the replication key pg-migrate added, public.audit_log_mig_id_key (mig_id)' <<<"$out" \
   || { echo "$out"; fail "expected audit_log to be keyed by mig_id"; }
+grep -q "WARN: *invalid index(es) on Heroku, left by a failed CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY: public.orders_status_uq\. " <<<"$out" \
+  || { echo "$out"; fail "expected a warning about the invalid index on Heroku"; }
 for w in "password" "heroku_ext" "materialized views"; do
   grep -q "WARN:.*$w" <<<"$out" || { echo "$out"; fail "expected a warning mentioning '$w'"; }
 done
@@ -357,10 +368,42 @@ goat="$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "
 pass "Bucardo keys: $goat"
 
 # ----------------------------------------------------------- build indexes
-step "build_indexes.sh as a detached job"
+step "build_indexes.sh as a detached job, while an index build it didn't start runs on Render"
+# An index build already running on Render when the job starts, as one is
+# when the job that started it died: Render keeps building after its client
+# is gone. Build indexes must wait for it, not drop its index or ANALYZE the
+# table under it (either deadlocks with it, and Postgres cancels one). An
+# open transaction holding a ROW EXCLUSIVE lock keeps the build waiting.
+admin_dst -c "BEGIN" -c "LOCK public.orders IN ROW EXCLUSIVE MODE" -c "SELECT pg_sleep(8)" -c "COMMIT" >/dev/null &
+hold_orders=$!
+# Another on customers, open until after the builds start: each build on
+# customers then waits for it, and with --jobs 2, a second build on the same
+# table would queue on the table lock and deadlock with the first.
+admin_dst -c "BEGIN" -c "LOCK public.customers IN ROW EXCLUSIVE MODE" -c "SELECT pg_sleep(25)" -c "COMMIT" >/dev/null &
+hold_customers=$!
+lock_q="SELECT count(DISTINCT l.relation) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+  WHERE l.relation IN ('public.orders'::regclass, 'public.customers'::regclass) AND l.mode = 'RowExclusiveLock' AND l.granted
+    AND a.query LIKE 'SELECT pg_sleep(%'"
+for i in $(seq 1 20); do [ "$(admin_dst -c "$lock_q")" = 2 ] && break; sleep 0.5; [ "$i" -lt 20 ] || fail "could not lock public.orders and public.customers"; done
+dst -c "CREATE INDEX CONCURRENTLY orders_customer_id_idx ON public.orders USING btree (customer_id)" & other_build=$!
+progress_q="SELECT count(*) FROM pg_stat_progress_create_index WHERE relid = 'public.orders'::regclass"
+for i in $(seq 1 20); do [ "$(admin_dst -c "$progress_q")" = 1 ] && break; sleep 0.5; [ "$i" -lt 20 ] || fail "the build on public.orders did not start"; done
 mig /opt/migrate/job.sh start build_indexes.sh --jobs 2
 mig /opt/migrate/job.sh wait build_indexes.sh 600 || { mig /opt/migrate/job.sh tail build_indexes.sh 80; fail "build_indexes failed"; }
-mig /opt/migrate/job.sh tail build_indexes.sh 3
+wait "$other_build" || fail "the index build build_indexes.sh didn't start failed; was it cancelled?"
+wait "$hold_orders" "$hold_customers"
+build_log="$(mig /opt/migrate/job.sh tail build_indexes.sh 200)"
+tail -n 3 <<<"$build_log"
+grep -q "waiting for an index build this run didn't start: pid [0-9]*, public.orders_customer_id_idx on public.orders" <<<"$build_log" \
+  || { printf '%s\n' "$build_log"; fail "build_indexes did not wait for the build it didn't start"; }
+for bad in 'deadlock detected' 'dropping invalid index' 'attempt [0-9]' 'ANALYZE before the index build failed'; do
+  grep -q "$bad" <<<"$build_log" && { printf '%s\n' "$build_log"; fail "build_indexes log has '$bad'"; }
+done
+pass "waited for the other build; no deadlocks, retries or dropped indexes with --jobs 2"
+grep -q "WARN.*left out of the index check, invalid on Heroku (pg_dump leaves them out, so Render doesn't get them): public.orders_status_uq" <<<"$build_log" \
+  || { printf '%s\n' "$build_log"; fail "build_indexes did not report ignoring the invalid index on Heroku"; }
+[ "$(dst -c "SELECT count(*) FROM pg_class WHERE relname = 'orders_status_uq'")" = 0 ] || fail "orders_status_uq exists on Render"
+pass "ignored the index that is invalid on Heroku"
 [ "$(dst -c "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND n.nspname IN ('public','billing')")" = 0 ] \
   || fail "invalid indexes on target"
 [ "$(dst -c "SELECT obj_description('billing.invoices_order_id_idx'::regclass)")" = "lookup by order" ] || fail "index comment not applied"
@@ -507,6 +550,8 @@ dst -c "DROP INDEX CONCURRENTLY public.orders_created_idx" -c "CREATE INDEX CONC
 pass "cutover refuses missing and invalid indexes and leaves Bucardo running"
 mig /opt/migrate/cutover.sh --confirm | tee "${TMPDIR:-/tmp}/pgm-cutover.txt"
 grep -q 'indexes: all [0-9]* on Heroku present and valid on Render' "${TMPDIR:-/tmp}/pgm-cutover.txt" || fail "cutover did not report the index check"
+grep -q 'ignored   index public.orders_status_uq  invalid on Heroku, so pg_dump left it out' "${TMPDIR:-/tmp}/pgm-cutover.txt" \
+  || fail "cutover did not report ignoring the invalid index on Heroku"
 wait_phase cutover-done 10
 if [ "$E2E_SUPERUSER" = yes ]; then
   grep -q 'ownership: everything migration_super_user created on Render now belongs to migrator' "${TMPDIR:-/tmp}/pgm-cutover.txt" \
@@ -537,8 +582,11 @@ done
 seq_q="SELECT string_agg(schemaname||'.'||sequencename||'='||coalesce(last_value::text,'-'), ',' ORDER BY schemaname, sequencename) FROM pg_sequences WHERE schemaname IN ('public','billing')"
 [ "$(src -c "$seq_q")" = "$(dst -c "$seq_q")" ] || fail "sequences differ: $(src -c "$seq_q") vs $(dst -c "$seq_q")"
 pass "sequences match: $(dst -c "$seq_q")"
-idx_q="SELECT string_agg(schemaname||'.'||indexname, ',' ORDER BY schemaname, indexname) FROM pg_indexes WHERE schemaname IN ('public','billing')"
-[ "$(src -c "$idx_q")" = "$(dst -c "$idx_q")" ] || fail "index sets differ"
+# Valid indexes only: public.orders_status_uq is invalid on Heroku and not migrated.
+idx_q="SELECT string_agg(n.nspname||'.'||c.relname, ',' ORDER BY n.nspname, c.relname) FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE i.indisvalid AND n.nspname IN ('public','billing')"
+[ "$(src -c "$idx_q")" = "$(dst -c "$idx_q")" ] || fail "index sets differ: heroku=$(src -c "$idx_q") render=$(dst -c "$idx_q")"
 pass "index sets match ($(dst -c "SELECT count(*) FROM pg_indexes WHERE schemaname IN ('public','billing')") indexes, none invalid)"
 mig /opt/migrate/status.sh --json | jq -e '.processes.bucardo == false and .processes.watchdog == false' >/dev/null || fail "Bucardo or watchdog still running after cutover"
 pass "Bucardo stopped"
