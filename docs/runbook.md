@@ -346,6 +346,20 @@ are in `sandbox/`.
   running without the sync, and the watchdog restarts Bucardo once both
   databases answer, which replicates them. **Restart Bucardo / watchdog**
   does the same right away.
+- **Start sync failed with `deadlock detected`.** Bucardo adds its triggers
+  to every table on Heroku in one transaction, and an app transaction that
+  writes several of the same tables can deadlock with it. Postgres cancels
+  one of the two. If it cancelled Bucardo's, nothing was saved: rerun Start
+  sync. If it keeps happening, run it when writes are light. The app's own
+  transaction can be the one cancelled, so expect an error in the app's log
+  too. See [future-work.md](future-work.md).
+- **Start sync failed with `too many connections for role`.** Heroku limits
+  connections per database user, and your app, pg-migrate and Bucardo
+  usually share that user. `heroku pg:info` shows the connections in use
+  and the limit. Free some, for example by lowering your app's pool size or
+  scaling down a process type that holds idle connections, then rerun Start
+  sync. Bucardo needs several connections of its own while it runs. See
+  [future-work.md](future-work.md).
 - **The web app was redeployed mid-step.** Nothing to do: the job resumes
   and its log says so.
 - **A script in the image is wrong.** Fix it in `sandbox/`, deploy, rebuild

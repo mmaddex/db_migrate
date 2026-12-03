@@ -25,6 +25,7 @@ const fmt = {
     return (i ? v.toFixed(v < 10 ? 2 : 1) : v) + ' ' + u[i];
   },
   clock: (t) => (t ? new Date(t * 1000).toLocaleTimeString([], { hour12: false }) : '–'),
+  when: (t) => (t ? new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : '–'),
   dur: (s) => {
     if (s == null) return '–';
     s = Math.max(0, Math.round(s));
@@ -75,16 +76,32 @@ function showTab() {
 // ---------------------------------------------------------------- charts
 class LineChart {
   /* Time-series lines with a crosshair tooltip, target bands and event markers.
-     series: [{key, label, color: '--css-var', dashed, get(point)}] */
+     series: [{key, label, color: '--css-var', dashed, get(point)}]
+     Live charts show the last S.window seconds up to the newest point. The
+     Timeline tab passes range() -> [t0, t1], bucket() (seconds per point),
+     gap() (a line breaks where points are further apart: no traffic, or the
+     app was down) and onBrush(t0, t1), called after a drag across the chart. */
   constructor(host, opts) {
-    this.host = host; this.o = opts; this.data = []; this.events = []; this.hover = null;
+    this.host = host; this.o = opts; this.data = []; this.events = []; this.hover = null; this.brush = null;
     host.classList.add('chart');
     host.innerHTML = `<canvas height="${opts.height || 180}" aria-label="${esc(opts.label)}" role="img"></canvas><div class="tip hidden"></div>`;
     this.canvas = $('canvas', host); this.tip = $('.tip', host);
-    this.canvas.addEventListener('mousemove', (e) => { this.hover = e.offsetX; this.draw(); });
+    this.canvas.addEventListener('mousemove', (e) => { this.hover = e.offsetX; if (this.brush) this.brush.x1 = e.offsetX; this.draw(); });
     this.canvas.addEventListener('mouseleave', () => { this.hover = null; this.draw(); });
-    new ResizeObserver(() => this.draw()).observe(host);
+    if (opts.onBrush) {
+      this.canvas.classList.add('brushable');
+      this.canvas.addEventListener('mousedown', (e) => { if (e.button === 0) { this.brush = { x0: e.offsetX, x1: e.offsetX }; e.preventDefault(); } });
+      this.onUp = () => {
+        const b = this.brush; this.brush = null;
+        if (!b || !this.map || Math.abs(b.x1 - b.x0) < 6) { this.draw(); return; }
+        const ta = this.map.t(Math.min(b.x0, b.x1)); const tb = this.map.t(Math.max(b.x0, b.x1));
+        this.draw(); this.o.onBrush(Math.floor(ta), Math.ceil(tb));
+      };
+      window.addEventListener('mouseup', this.onUp);
+    }
+    this.ro = new ResizeObserver(() => this.draw()); this.ro.observe(host);
   }
+  destroy() { this.ro.disconnect(); if (this.onUp) window.removeEventListener('mouseup', this.onUp); }
   set(data, events) { this.data = data || []; this.events = events || []; this.draw(); }
   draw() {
     const c = this.canvas; const dpr = window.devicePixelRatio || 1;
@@ -95,23 +112,33 @@ class LineChart {
     g.clearRect(0, 0, W, H);
     const pad = { l: 52, r: 12, t: 16, b: 22 };
     const d = this.data; const series = this.o.series;
-    const now = Date.now() / 1000; const t1 = d.length ? d[d.length - 1].t + 1 : now; const t0 = t1 - S.window;
+    const bk = this.o.bucket ? this.o.bucket() : 1;
+    const gap = this.o.gap ? this.o.gap() : Infinity;
+    let t0; let t1;
+    if (this.o.range) [t0, t1] = this.o.range();
+    else { t1 = d.length ? d[d.length - 1].t + 1 : Date.now() / 1000; t0 = t1 - S.window; }
+    const span = Math.max(1, t1 - t0);
     let ymax = 0;
     for (const p of d) for (const s of series) { const v = s.get(p); if (v != null && v > ymax) ymax = v; }
     ymax = niceMax(ymax || this.o.minMax || 1);
-    const X = (t) => pad.l + ((t - t0) / (t1 - t0)) * (W - pad.l - pad.r);
+    const X = (t) => pad.l + ((t - t0) / span) * (W - pad.l - pad.r);
     const Y = (v) => H - pad.b - (v / ymax) * (H - pad.t - pad.b);
+    this.map = { t: (x) => t0 + ((x - pad.l) / (W - pad.l - pad.r)) * span };
+    const when = (t) => (span > 86400 ? fmt.when(t) : fmt.clock(t));
     // target bands
     if (this.o.bands && d.length) {
       let start = 0;
       for (let i = 1; i <= d.length; i++) {
         if (i === d.length || d[i].target !== d[start].target) {
-          const x0 = Math.max(pad.l, X(d[start].t)); const x1 = X(i === d.length ? t1 : d[i].t);
-          g.fillStyle = css(d[start].target === 'render' ? '--band-render' : '--band-heroku');
-          g.fillRect(x0, pad.t, x1 - x0, H - pad.t - pad.b);
-          if (x1 - x0 > 50) {
-            g.fillStyle = css('--text-faint'); g.font = '500 11px ' + css('--font-default');
-            g.fillText(d[start].target === 'render' ? 'Render' : 'Heroku', x0 + 6, pad.t + 11);
+          const end = i === d.length ? (this.o.range ? d[i - 1].t + bk : t1) : d[i].t;
+          const x0 = Math.max(pad.l, X(d[start].t)); const x1 = Math.min(W - pad.r, X(end));
+          if (x1 > x0) {
+            g.fillStyle = css(d[start].target === 'render' ? '--band-render' : '--band-heroku');
+            g.fillRect(x0, pad.t, x1 - x0, H - pad.t - pad.b);
+            if (x1 - x0 > 50) {
+              g.fillStyle = css('--text-faint'); g.font = '500 11px ' + css('--font-default');
+              g.fillText(d[start].target === 'render' ? 'Render' : 'Heroku', x0 + 6, pad.t + 11);
+            }
           }
           start = i;
         }
@@ -125,50 +152,71 @@ class LineChart {
       g.beginPath(); g.moveTo(pad.l, y); g.lineTo(W - pad.r, y); g.stroke();
       g.fillText(this.o.yFormat ? this.o.yFormat(v) : fmt.rate(v), pad.l - 6, y);
     }
-    // x axis: a tick a minute
+    // x axis: round times, at most one label per 90 px
     g.textAlign = 'center'; g.textBaseline = 'top';
-    const step = S.window > 600 ? 180 : S.window > 300 ? 120 : 60;
-    for (let t = Math.ceil(t0 / step) * step; t < t1; t += step) {
+    const most = Math.max(2, Math.min(7, Math.floor((W - pad.l - pad.r) / 90)));
+    const step = TICK_STEPS.find((s) => span / s <= most) || 604800;
+    const tick = (t) => {
+      const dt = new Date(t * 1000);
+      if (step >= 86400) return dt.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      const hm = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: step < 60 ? '2-digit' : undefined, hour12: false });
+      return span > 86400 ? dt.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + hm : hm;
+    };
+    // Steps of a day or more start at local midnight.
+    const offset = step >= 86400 ? new Date(t0 * 1000).getTimezoneOffset() * 60 : 0;
+    for (let t = Math.ceil((t0 - offset) / step) * step + offset; t < t1; t += step) {
       const x = X(t); if (x < pad.l + 15 || x > W - pad.r - 15) continue;
-      g.fillText(new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }), x, H - pad.b + 6);
+      g.fillText(tick(t), x, H - pad.b + 6);
     }
     // events
     for (const e of this.events) {
-      if (e.t < t0) continue;
+      if (e.t < t0 || e.t > t1) continue;
       const x = Math.round(X(e.t)) + 0.5;
       g.strokeStyle = css('--text-faint'); g.setLineDash([2, 3]); g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, H - pad.b); g.stroke();
       g.setLineDash([]);
     }
-    // series
+    // series: a line per run of points, a dot for a point on its own
     for (const s of series) {
-      g.strokeStyle = css(s.color); g.lineWidth = 2; g.lineJoin = 'round'; g.setLineDash(s.dashed ? [5, 4] : []);
-      g.beginPath(); let pen = false;
+      const runs = []; let run = []; let last = null;
       for (const p of d) {
         const v = s.get(p);
-        if (v == null) { pen = false; continue; }
-        const x = X(p.t + 0.5); const y = Y(Math.min(v, ymax));
-        if (!pen) { g.moveTo(x, y); pen = true; } else g.lineTo(x, y);
+        if (run.length && (v == null || p.t - last > gap)) { runs.push(run); run = []; }
+        if (v == null) continue;
+        run.push([X(p.t + bk / 2), Y(Math.min(v, ymax))]); last = p.t;
       }
-      g.stroke(); g.setLineDash([]);
+      if (run.length) runs.push(run);
+      g.strokeStyle = css(s.color); g.fillStyle = css(s.color); g.lineWidth = 2; g.lineJoin = 'round'; g.setLineDash(s.dashed ? [5, 4] : []);
+      for (const r of runs) {
+        if (r.length === 1) { g.beginPath(); g.arc(r[0][0], r[0][1], 2, 0, 7); g.fill(); continue; }
+        g.beginPath(); g.moveTo(r[0][0], r[0][1]);
+        for (let i = 1; i < r.length; i++) g.lineTo(r[i][0], r[i][1]);
+        g.stroke();
+      }
+      g.setLineDash([]);
+    }
+    // drag selection
+    if (this.brush) {
+      const xa = Math.max(pad.l, Math.min(this.brush.x0, this.brush.x1)); const xb = Math.min(W - pad.r, Math.max(this.brush.x0, this.brush.x1));
+      g.fillStyle = css('--brush'); g.fillRect(xa, pad.t, xb - xa, H - pad.t - pad.b);
     }
     // crosshair + tooltip
     this.tip.classList.add('hidden');
-    if (this.hover != null && d.length && this.hover > pad.l) {
-      const t = t0 + ((this.hover - pad.l) / (W - pad.l - pad.r)) * (t1 - t0);
+    if (this.hover != null && d.length && this.hover > pad.l && !this.brush) {
+      const t = this.map.t(this.hover);
       let best = null;
-      for (const p of d) if (!best || Math.abs(p.t + 0.5 - t) < Math.abs(best.t + 0.5 - t)) best = p;
-      if (best) {
-        const x = Math.round(X(best.t + 0.5)) + 0.5;
+      for (const p of d) if (!best || Math.abs(p.t + bk / 2 - t) < Math.abs(best.t + bk / 2 - t)) best = p;
+      if (best && Math.abs(best.t + bk / 2 - t) <= Math.max(bk, span / 40)) {
+        const x = Math.round(X(best.t + bk / 2)) + 0.5;
         g.strokeStyle = css('--border-strong'); g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, H - pad.b); g.stroke();
         for (const s of series) {
           const v = s.get(best); if (v == null) continue;
           g.fillStyle = css('--chart-surface'); g.beginPath(); g.arc(x, Y(Math.min(v, ymax)), 5, 0, 7); g.fill();
           g.fillStyle = css(s.color); g.beginPath(); g.arc(x, Y(Math.min(v, ymax)), 3.5, 0, 7); g.fill();
         }
-        const evs = this.events.filter((e) => Math.abs(e.t - best.t) < Math.max(2, S.window / 150));
-        this.tip.innerHTML = `<div class="faint">${fmt.clock(best.t)}${best.target ? ' · ' + (best.target === 'render' ? 'Render' : 'Heroku') : ''}</div>`
+        const evs = this.events.filter((e) => e.t >= best.t - Math.max(1, span / 300) && e.t < best.t + bk + Math.max(1, span / 300));
+        this.tip.innerHTML = `<div class="faint">${when(best.t)}${bk > 1 ? ' + ' + fmt.dur(bk) : ''}${best.target ? ' · ' + (best.target === 'render' ? 'Render' : 'Heroku') : ''}</div>`
           + series.map((s) => `<div class="row"><span><span class="swatch" style="background:${css(s.color)}"></span> ${esc(s.label)}</span><b>${esc((this.o.yFormat || fmt.rate)(s.get(best)))}</b></div>`).join('')
-          + evs.map((e) => `<div class="faint">◆ ${esc(e.text)}</div>`).join('');
+          + evs.slice(0, 6).map((e) => `<div class="faint">◆ ${esc(e.text)}</div>`).join('') + (evs.length > 6 ? `<div class="faint">◆ and ${evs.length - 6} more</div>` : '');
         this.tip.classList.remove('hidden');
         const tw = this.tip.offsetWidth;
         this.tip.style.left = Math.min(W - tw - 4, Math.max(4, x + 12 + tw > W ? x - tw - 12 : x + 12)) + 'px';
@@ -177,6 +225,7 @@ class LineChart {
     }
   }
 }
+const TICK_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 180, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
 function niceMax(v) {
   const p = Math.pow(10, Math.floor(Math.log10(v))); const m = v / p;
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
@@ -366,7 +415,7 @@ function renderTraffic() {
     tile('p95', fmt.ms(n.p95), 'ms', 'last 10 s'),
     tile('p99', fmt.ms(n.p99), 'ms', 'last 10 s'),
     tile('Errors', fmt.rate(n.err), '/s', `${fmt.n(tot.err || 0)} total`, n.err > 0 ? 'err-text' : ''),
-    tile('Shed', fmt.rate(n.shed), '/s', `limit ${e.concurrency} in flight`, n.shed > 0 ? 'warn-text' : ''),
+    tile('Shed', fmt.rate(n.shed), '/s', `limit ${e.limit} in flight${e.limit < e.concurrency ? ' (capped)' : ''}`, n.shed > 0 ? 'warn-text' : ''),
     tile('Traffic to', e.targets[e.active].label, '', esc(e.targets[e.active].display)),
   ].join('');
   const evs = e.events.filter((x) => ['target', 'writes', 'marker', 'pause', 'validation'].includes(x.kind));
@@ -393,13 +442,22 @@ function renderTraffic() {
 }
 
 // --------------------------------------------------------------- postgres
+function poolLine(t) {
+  /* The load pool's size against the database user's connection limit (Target.pool_max). */
+  const st = t.pool || {}; const lim = t.conn_limit;
+  const open = `${fmt.n(st.pool_size)} open, up to ${fmt.n(t.pool_max)}`;
+  if (!lim) return `${open} <span class="faint">· connection limit not read yet</span>`;
+  const whose = lim.source === 'role' ? 'this user' : 'the server';
+  const capped = t.pool_max < S.state.engine.concurrency;
+  return `${open}${capped ? ' <span class="warn-text">(capped)</span>' : ''} <span class="faint">· ${whose} allows ${fmt.n(lim.limit)}; ${t.stats_pool_max} kept for stats, ${t.headroom} for others such as Bucardo</span>`;
+}
 function renderPostgres() {
   const st = S.state; const pg = st.pg; const names = Object.keys(pg);
   const stamp = names.map((k) => pg[k].at || pg[k].error_at || 0).join(',');
   if (S.pgRenderedAt === stamp && $('#pg-side')) return;
   S.pgRenderedAt = stamp;
   const L = (k) => st.engine.targets[k].label;
-  const v = (k, f) => { try { return f(pg[k]); } catch { return '–'; } };
+  const v = (k, f) => { try { return f(pg[k], k); } catch { return '–'; } };
   const rows = [
     ['Status', (p) => (p.ok ? `<span class="chip ok">polled ${fmt.clock(p.at)}</span>` : `<span class="chip bad">${esc(p.error)}</span>`)],
     ['Server', (p) => esc(p.info.version)],
@@ -407,6 +465,7 @@ function renderPostgres() {
     ['Database size', (p) => fmt.bytes(p.info.size)],
     ['App user can write', (p) => (p.privileges ? (p.privileges.insert ? '<span class="ok-text">yes</span>' : '<span class="warn-text">no (read-only until cutover)</span>') + ` <span class="faint">· tables owned by ${esc(p.privileges.owner)}</span>` : '–')],
     ['Connections', (p) => `${p.activity.active} active · ${p.activity.idle} idle · ${p.activity.idle_in_tx} idle in tx <span class="faint">· ${p.activity.total} of ${p.info.max_connections} · pgload ${p.activity.pgload}${p.activity.bucardo ? ' · bucardo ' + p.activity.bucardo : ''}</span>`],
+    ['Load pool', (p, k) => poolLine(st.engine.targets[k])],
     ['Commits / rollbacks', (p) => `${fmt.rate(p.rates.commits)} <span class="faint">/s</span> · ${fmt.rate(p.rates.rollbacks)} <span class="faint">/s</span>`],
     ['Cache hit', (p) => fmt.pct(p.rates.cache_hit)],
     ['Rows read', (p) => `${fmt.n(p.rates.returned)} <span class="faint">returned/s</span> · ${fmt.n(p.rates.fetched)} <span class="faint">fetched/s</span>`],
@@ -476,6 +535,7 @@ function renderPostgres() {
       <tbody>${idxRows.map((r) => `<tr><td class="mono small">${esc(r.name)}${names.some((k) => r[k] && r[k].valid === false) ? ' <span class="chip bad">invalid</span>' : ''}</td><td class="small">${esc(r.table)}</td>${names.map((k) => (r[k] ? `<td class="r">${fmt.rate(r[k].scans_s)}</td><td class="r">${fmt.bytes(r[k].bytes)}</td>` : '<td class="r faint">missing</td><td></td>')).join('')}</tr>`).join('')}</tbody></table></div></div>
     <div class="grid-2">${names.map((k) => `<div class="card"><div class="card-head"><h2>${L(k)}: top statements</h2><span class="faint small">pg_stat_statements, by total time</span></div><div class="card-body flush table-wrap">${stmts(k)}</div></div>`).join('')}</div>
     <div class="grid-2">${names.map((k) => `<div class="card"><div class="card-head"><h2>${L(k)}: oldest open transactions</h2><span class="faint small">Long ones hold up pg-migrate's cutover</span></div><div class="card-body flush table-wrap">${longest(k)}</div></div>`).join('')}</div>`;
+  if (charts.tps) charts.tps.destroy();
   charts.tps = new LineChart($('#chart-tps'), { label: 'Commits per second', series: tps, height: 180 });
   const pts = []; const hist = st.pg_history;
   const times = new Set(); names.forEach((k) => (hist[k] || []).forEach((p) => times.add(Math.round(p.t))));
@@ -618,16 +678,282 @@ function renderIndexes() {
 function bindVal() { const b = $('#val-run'); if (b) b.addEventListener('click', runValidation); }
 
 // --------------------------------------------------------------- timeline
+/* With LOADTEST_HISTORY_URL set, the Timeline tab reads the saved history
+   (/api/history): any range, back to the first rehearsal kept. Without it,
+   it lists what this run of the app holds in memory. */
+const HZ = { preset: '1h', from: null, to: null, data: null, loading: false, error: null, kinds: new Set(), search: '',
+  openQuery: null, qdata: null, fetchedAt: 0, seq: 0, qseq: 0 };
+const PRESETS = [['15m', 900, '15 min'], ['1h', 3600, '1 h'], ['6h', 21600, '6 h'], ['24h', 86400, '24 h'], ['all', null, 'All']];
+const MARK_KINDS = ['target', 'writes', 'marker', 'pause', 'validation', 'engine', 'stats'];
+const tlabel = (k) => (S.state.engine.targets[k] ? S.state.engine.targets[k].label : k === 'render' ? 'Render' : 'Heroku');
+
 function renderTimeline() {
+  const hs = S.state.history;
+  if (!hs || !hs.enabled) { renderLiveTimeline(); return; }
+  if (!$('#h-status')) buildHistory();
+  renderHistoryStatus();
+  if (HZ.preset && !HZ.loading && Date.now() - HZ.fetchedAt > 10000) loadHistory();
+}
+
+function historyRange() {
+  if (HZ.preset === 'all') return [null, null];
+  if (HZ.preset) { const now = Date.now() / 1000; return [now - PRESETS.find((p) => p[0] === HZ.preset)[1], now]; }
+  return [HZ.from, HZ.to];
+}
+function showRange(from, to) {
+  HZ.preset = null; HZ.from = from; HZ.to = to; HZ.data = HZ.data && { ...HZ.data, range: { from, to } };
+  loadHistory();
+}
+
+async function loadHistory() {
+  const [f, t] = historyRange(); const seq = ++HZ.seq; HZ.loading = true; renderHistoryStatus();
+  const q = new URLSearchParams({ points: String(Math.max(200, Math.min(1200, Math.round(($('#panel-timeline').clientWidth || 1200) / 1.5)))) });
+  if (f != null) q.set('from', f.toFixed(0));
+  if (t != null) q.set('to', t.toFixed(0));
+  try {
+    const d = await api('/api/history?' + q);
+    if (seq !== HZ.seq) return;
+    HZ.data = d; HZ.error = null;
+  } catch (e) {
+    if (seq !== HZ.seq) return;
+    HZ.error = e.message;
+  }
+  HZ.loading = false; HZ.fetchedAt = Date.now();
+  renderHistory();
+  if (HZ.openQuery) loadQuerySeries();
+}
+
+async function loadQuerySeries() {
+  const d = HZ.data; if (!d || d.empty || !HZ.openQuery) return;
+  const seq = ++HZ.qseq;
+  try {
+    const r = await api(`/api/history/query?name=${encodeURIComponent(HZ.openQuery)}&from=${d.range.from}&to=${d.range.to}`);
+    if (seq === HZ.qseq) { HZ.qdata = r; drawQueryChart(); }
+  } catch (e) { /* the table still shows the totals */ }
+}
+
+function buildHistory() {
+  const thr = [
+    { label: 'Target rate', color: '--axis', dashed: true, get: (x) => x.rps_target },
+    { label: 'Completed', color: '--series-1', get: (x) => x.ok },
+    { label: 'Errors', color: '--status-critical', get: (x) => x.err },
+    { label: 'Shed', color: '--status-shed', get: (x) => x.shed },
+  ];
+  const lat = [
+    { label: 'p50', color: '--seq-1', get: (x) => x.p50 },
+    { label: 'p95', color: '--seq-2', get: (x) => x.p95 },
+    { label: 'p99', color: '--seq-3', get: (x) => x.p99 },
+  ];
+  const both = (key, extra = {}) => [
+    { label: tlabel('heroku'), color: '--series-1', get: (p) => (p.heroku ? p.heroku[key] : null), ...extra },
+    { label: tlabel('render'), color: '--series-2', get: (p) => (p.render ? p.render[key] : null), ...extra },
+  ];
+  const conn = [...both('total'), ...both('pgload', { dashed: true }).map((s) => ({ ...s, label: s.label + ' pgload' }))];
+  const lag = [{ label: 'Orders not on Render yet', color: '--series-2',
+    get: (p) => (p.heroku && p.render && p.heroku.max_orders != null && p.render.max_orders != null ? Math.max(0, p.heroku.max_orders - p.render.max_orders) : null) }];
+  const card = (title, note, id, series) => `<div class="card"><div class="card-head"><h2>${title}</h2><span class="faint small">${note}</span></div>
+    <div class="card-body">${legend(series)}<div id="${id}"></div></div></div>`;
+  $('#panel-timeline').innerHTML = `
+    <div class="card"><div class="card-head"><h2>Timeline</h2>
+      <div class="btn-row"><div class="seg" id="h-presets" role="group" aria-label="Range">${PRESETS.map(([k, , l]) => `<button type="button" data-p="${k}">${l}</button>`).join('')}</div>
+        <input class="input" type="datetime-local" step="1" id="h-from" aria-label="From"><span class="faint small">to</span>
+        <input class="input" type="datetime-local" step="1" id="h-to" aria-label="To">
+        <button class="btn btn-ghost btn-sm" id="h-show" type="button">Show</button>
+        <button class="btn btn-ghost btn-sm" id="h-out" type="button">Zoom out</button></div></div>
+      <div class="card-body"><div class="btn-row" style="justify-content:space-between"><span class="small" id="h-status"></span>
+        <span class="btn-row"><button class="btn btn-ghost btn-sm" id="h-json" type="button">Download JSON</button>
+        <button class="btn btn-ghost btn-sm" id="h-csv-series" type="button">Series CSV</button>
+        <button class="btn btn-ghost btn-sm" id="h-csv-events" type="button">Events CSV</button></span></div></div></div>
+    <div class="grid-2">
+      ${card('Throughput', 'req/s, average per point', 'hc-thr', thr)}
+      ${card('Latency', 'ms, completed requests', 'hc-lat', lat)}
+      ${card('Commits per second', 'all sessions, not just this app', 'hc-tps', both('commits'))}
+      ${card('Connections', 'peak per point; dashed: this app', 'hc-conn', conn)}
+      ${card('Sessions waiting on locks', 'peak per point', 'hc-locks', both('waiting_on_locks'))}
+      ${card('Replication', 'newest order id on Heroku minus on Render; 0 once Render has caught up', 'hc-lag', lag)}
+    </div>
+    <div class="card"><div class="card-head"><h2>Events</h2><div class="btn-row"><div class="seg" id="h-kinds" role="group" aria-label="Event kinds"></div>
+      <input class="input" id="h-search" placeholder="Search events" aria-label="Search events"></div></div>
+      <div class="card-body flush"><div class="timeline wide" id="h-events"></div></div></div>
+    <div class="card"><div class="card-head"><h2>Write pauses</h2><span class="faint small">From Pause writes to Resume writes, in this range</span></div>
+      <div class="card-body flush table-wrap"><table class="t" id="h-pauses"></table></div></div>
+    <div class="card"><div class="card-head"><h2>Queries</h2><span class="faint small" id="h-q-note"></span></div>
+      <div class="card-body flush table-wrap scroll-y"><table class="t" id="h-queries"></table></div></div>
+    <div class="card"><div class="card-head"><h2>Errors</h2><span class="faint small">By query, database and SQLSTATE, with the last message</span></div>
+      <div class="card-body flush table-wrap"><table class="t" id="h-errors"></table></div></div>`;
+  const range = () => (HZ.data && !HZ.data.empty ? [HZ.data.range.from, HZ.data.range.to] : [Date.now() / 1000 - 3600, Date.now() / 1000]);
+  const bucket = () => (HZ.data && HZ.data.bucket) || 1;
+  const pgBucket = () => (HZ.data && HZ.data.pg_bucket) || 5;
+  const common = { range, height: 200, onBrush: showRange };
+  charts.hthr = new LineChart($('#hc-thr'), { ...common, label: 'Throughput', series: thr, bands: true, bucket, gap: () => bucket() * 1.5 });
+  charts.hlat = new LineChart($('#hc-lat'), { ...common, label: 'Latency', series: lat, bands: true, bucket, gap: () => bucket() * 1.5, yFormat: fmt.ms });
+  const pgOpts = { ...common, height: 170, bucket: pgBucket, gap: () => Math.max(pgBucket() * 2.5, 30) };
+  charts.htps = new LineChart($('#hc-tps'), { ...pgOpts, label: 'Commits per second', series: both('commits') });
+  charts.hconn = new LineChart($('#hc-conn'), { ...pgOpts, label: 'Connections', series: conn, yFormat: (v) => fmt.n(v) });
+  charts.hlocks = new LineChart($('#hc-locks'), { ...pgOpts, label: 'Sessions waiting on locks', series: both('waiting_on_locks'), yFormat: (v) => fmt.n(v) });
+  charts.hlag = new LineChart($('#hc-lag'), { ...pgOpts, label: 'Replication', series: lag, yFormat: (v) => fmt.n(v) });
+
+  $$('#h-presets button').forEach((b) => b.addEventListener('click', () => { HZ.preset = b.dataset.p; loadHistory(); }));
+  $('#h-show').addEventListener('click', () => {
+    const a = Date.parse($('#h-from').value) / 1000; const b = Date.parse($('#h-to').value) / 1000;
+    if (Number.isFinite(a) && Number.isFinite(b) && b > a) showRange(a, b);
+  });
+  $('#h-out').addEventListener('click', () => {
+    const d = HZ.data; if (!d || d.empty) return;
+    const mid = (d.range.from + d.range.to) / 2; const half = (d.range.to - d.range.from);
+    const lo = Math.max(d.extent.from, mid - half); const hi = Math.min(d.extent.to + 1, mid + half);
+    showRange(lo, hi > lo ? hi : lo + half * 2);
+  });
+  $('#h-search').addEventListener('input', (e) => { HZ.search = e.target.value.trim().toLowerCase(); renderHistoryEvents(); });
+  $('#h-json').addEventListener('click', () => HZ.data && download(`pgload-timeline-${stamp()}.json`, JSON.stringify(HZ.data, null, 1), 'application/json'));
+  $('#h-csv-series').addEventListener('click', () => {
+    const d = HZ.data; if (!d || d.empty) return;
+    const rows = [['time', 'seconds', 'database', 'target_rps', 'started_per_s', 'completed_per_s', 'errors_per_s', 'shed_per_s', 'writes_per_s', 'p50_ms', 'p95_ms', 'p99_ms']]
+      .concat(d.series.map((p) => [iso(p.t), d.bucket, p.target, p.rps_target, p.started, p.ok, p.err, p.shed, p.writes, p.p50, p.p95, p.p99]));
+    download(`pgload-series-${stamp()}.csv`, csv(rows), 'text/csv');
+  });
+  $('#h-csv-events').addEventListener('click', () => {
+    const d = HZ.data; if (!d || d.empty) return;
+    download(`pgload-events-${stamp()}.csv`, csv([['time', 'kind', 'text']].concat(d.events.map((e) => [iso(e.t), e.kind, e.text]))), 'text/csv');
+  });
+}
+
+const iso = (t) => new Date(t * 1000).toISOString();
+const stamp = () => { const d = HZ.data && HZ.data.range; return d ? iso(d.from).slice(0, 19).replace(/:/g, '') : 'now'; };
+const csv = (rows) => rows.map((r) => r.map((v) => (v == null ? '' : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v))).join(',')).join('\n') + '\n';
+function download(name, text, type) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function toLocalInput(t) {
+  const d = new Date(t * 1000); const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function renderHistoryStatus() {
+  const el = $('#h-status'); if (!el) return;
+  const hs = S.state.history; const d = HZ.data;
+  const parts = [];
+  if (HZ.loading && !d) parts.push('Loading…');
+  if (HZ.error) parts.push(`<span class="err-text">${esc(HZ.error)}</span>`);
+  if (d && d.empty) parts.push('Nothing saved yet. The timeline fills as soon as the app runs.');
+  if (d && !d.empty) {
+    parts.push(`${fmt.when(d.range.from)} → ${fmt.when(d.range.to)} · ${fmt.dur(d.bucket)} per point · drag across a chart to zoom`);
+  }
+  if (hs.error) parts.push(`<span class="err-text">Can't save to the history database: ${esc(hs.error)}${hs.pending ? ` (${fmt.n(hs.pending)} rows waiting)` : ''}</span>`);
+  else parts.push(`<span class="faint">Saved to ${esc(hs.display)}${hs.last_write ? ', last write ' + fmt.dur(Date.now() / 1000 - hs.last_write) + ' ago' : ''}${hs.retention_days ? `; kept ${hs.retention_days} days` : ''}</span>`);
+  if (hs.dropped) parts.push(`<span class="warn-text">${fmt.n(hs.dropped)} rows dropped while the database was unreachable</span>`);
+  const html = parts.join(' · ');
+  if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+  $$('#h-presets button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.p === HZ.preset)));
+}
+
+function renderHistory() {
+  renderHistoryStatus();
+  const d = HZ.data; if (!d) return;
+  if (d.empty) {
+    Object.keys(charts).filter((k) => k.startsWith('h')).forEach((k) => charts[k].set([], []));
+    ['#h-events', '#h-pauses', '#h-queries', '#h-errors'].forEach((s) => { $(s).innerHTML = ''; });
+    return;
+  }
+  for (const [id, t] of [['#h-from', d.range.from], ['#h-to', d.range.to]]) if (document.activeElement !== $(id)) $(id).value = toLocalInput(t);
+  const marks = d.events.filter((e) => MARK_KINDS.includes(e.kind));
+  charts.hthr.set(d.series, marks); charts.hlat.set(d.series, marks);
+  const byT = new Map();
+  for (const [k, list] of Object.entries(d.pg || {})) for (const p of list) { const x = byT.get(p.t) || { t: p.t }; x[k] = p; byT.set(p.t, x); }
+  const pts = [...byT.values()].sort((a, b) => a.t - b.t);
+  ['htps', 'hconn', 'hlocks', 'hlag'].forEach((k) => charts[k].set(pts, marks));
+  renderHistoryEvents(); renderHistoryPauses(); renderHistoryQueries(); renderHistoryErrors();
+}
+
+function renderHistoryEvents() {
+  const d = HZ.data; if (!d || d.empty) return;
+  const kinds = [...new Set(d.events.map((e) => e.kind))].sort();
+  const kh = kinds.map((k) => `<button type="button" data-k="${esc(k)}" aria-pressed="${HZ.kinds.has(k)}">${esc(k)}</button>`).join('');
+  const seg = $('#h-kinds');
+  if (seg.dataset.html !== kh) {
+    seg.innerHTML = kh; seg.dataset.html = kh;
+    $$('button', seg).forEach((b) => b.addEventListener('click', () => {
+      if (HZ.kinds.has(b.dataset.k)) HZ.kinds.delete(b.dataset.k); else HZ.kinds.add(b.dataset.k);
+      seg.dataset.html = ''; renderHistoryEvents();
+    }));
+  }
+  const shown = d.events.filter((e) => (!HZ.kinds.size || HZ.kinds.has(e.kind)) && (!HZ.search || e.text.toLowerCase().includes(HZ.search) || e.kind.includes(HZ.search)));
+  const more = d.events_total > d.events.length ? `<div class="faint small ev-note">Showing the first ${fmt.n(d.events.length)} of ${fmt.n(d.events_total)} events in this range: zoom in to see the rest.</div>` : '';
+  $('#h-events').innerHTML = (shown.length ? shown.map((e) => `<button type="button" class="ev" data-t="${e.t}" title="Show the 10 minutes around this event"><span class="num">${fmt.when(e.t)}</span><span class="faint">${esc(e.kind)}</span><span>${esc(e.text)}</span></button>`).join('')
+    : '<div class="faint small ev-note">No events match.</div>') + more;
+  $$('#h-events [data-t]').forEach((b) => b.addEventListener('click', () => { const t = +b.dataset.t; showRange(t - 300, t + 300); }));
+}
+
+function renderHistoryPauses() {
+  const d = HZ.data;
+  const ps = d.events.filter((e) => e.kind === 'writes' && e.pause).map((e) => e.pause);
+  $('#h-pauses').innerHTML = `<thead><tr><th>Paused</th><th>Resumed</th><th class="r">Duration</th><th>Resumed on</th></tr></thead><tbody>
+    ${ps.length ? ps.map((p) => `<tr><td class="num">${fmt.when(p.from)}</td><td class="num">${fmt.when(p.to)}</td><td class="r">${fmt.dur(p.seconds)}</td><td>${esc(tlabel(p.target))}</td></tr>`).join('') : '<tr><td class="faint" colspan="4">None in this range.</td></tr>'}</tbody>`;
+}
+
+function renderHistoryQueries() {
+  const d = HZ.data; const span = Math.max(60, d.query_range.to - d.query_range.from);
+  const tg = ['heroku', 'render'].filter((k) => d.queries.some((r) => r.target === k));
+  const both = tg.length === 2;
+  const byQ = new Map();
+  for (const r of d.queries) { const x = byQ.get(r.query) || { query: r.query, total: 0 }; x[r.target] = r; x.total += r.ok + r.err; byQ.set(r.query, x); }
+  const rows = [...byQ.values()].sort((a, b) => b.total - a.total);
+  $('#h-q-note').textContent = `${fmt.when(d.query_range.from)} → ${fmt.when(d.query_range.to)}, in whole minutes. Select a query for its latency over time${both ? '; the last column compares p95 on Render with Heroku' : ''}.`;
+  const label = (n) => { const q = S.catalog.queries.find((x) => x.name === n); return q ? q.label : n; };
+  const cells = (r) => (r ? `<td class="r">${fmt.rate((r.ok + r.err) / span)}</td><td class="r">${fmt.ms(r.p50)}</td><td class="r">${fmt.ms(r.p95)}</td><td class="r">${fmt.ms(r.p99)}</td><td class="r ${r.err ? 'err-text' : ''}">${fmt.n(r.err)}</td>`
+    : '<td class="r faint">–</td><td></td><td></td><td></td><td></td>');
+  const ratio = (x) => {
+    if (!x.heroku || !x.render || !x.heroku.p95 || !x.render.p95) return '<td class="r faint">–</td>';
+    const v = x.render.p95 / x.heroku.p95;
+    return `<td class="r ${v >= 2 ? 'warn-text' : v <= 0.5 ? 'ok-text' : ''}">×${v < 10 ? v.toFixed(2) : fmt.n(v)}</td>`;
+  };
+  const ncols = 1 + tg.length * 5 + (both ? 1 : 0);
+  $('#h-queries').innerHTML = `<thead>${tg.length > 1 ? `<tr><th></th>${tg.map((k) => `<th colspan="5">${esc(tlabel(k))}</th>`).join('')}${both ? '<th></th>' : ''}</tr>` : ''}
+    <tr><th>Query</th>${tg.map(() => '<th class="r">req/s</th><th class="r">p50 ms</th><th class="r">p95 ms</th><th class="r">p99 ms</th><th class="r">Errors</th>').join('')}${both ? '<th class="r">p95 R÷H</th>' : ''}</tr></thead><tbody>
+    ${rows.length ? rows.map((x) => `<tr><td><button class="linkish" type="button" data-q="${esc(x.query)}" aria-expanded="${HZ.openQuery === x.query}">${esc(label(x.query))} <span class="faint">${HZ.openQuery === x.query ? '▾' : '▸'}</span></button><div class="faint small mono">${esc(x.query)}</div></td>${tg.map((k) => cells(x[k])).join('')}${both ? ratio(x) : ''}</tr>
+      ${HZ.openQuery === x.query ? `<tr class="detail"><td colspan="${ncols}"><div class="small faint">p95 and p50 (dashed) per database, ms</div><div id="hc-query"></div></td></tr>` : ''}`).join('')
+      : `<tr><td class="faint" colspan="${ncols}">No queries ran in this range.</td></tr>`}</tbody>`;
+  $$('#h-queries [data-q]').forEach((b) => b.addEventListener('click', () => {
+    HZ.openQuery = HZ.openQuery === b.dataset.q ? null : b.dataset.q; HZ.qdata = null;
+    renderHistoryQueries(); loadQuerySeries();
+  }));
+  drawQueryChart();
+}
+
+function drawQueryChart() {
+  const host = $('#hc-query'); const q = HZ.qdata;
+  if (!host || !q || q.query !== HZ.openQuery) return;
+  const series = ['heroku', 'render'].flatMap((k, i) => [
+    { label: `${tlabel(k)} p95`, color: i ? '--series-2' : '--series-1', get: (p) => (p[k] ? p[k].p95 : null) },
+    { label: `${tlabel(k)} p50`, color: i ? '--series-2' : '--series-1', dashed: true, get: (p) => (p[k] ? p[k].p50 : null) },
+  ]);
+  if (charts.hquery) charts.hquery.destroy();
+  const c = charts.hquery = new LineChart(host, { label: 'Query latency', series, height: 170, yFormat: fmt.ms, range: () => [q.range.from, q.range.to],
+    bucket: () => q.bucket, gap: () => q.bucket * 1.5, onBrush: showRange });
+  c.set(q.series, HZ.data.events.filter((e) => MARK_KINDS.includes(e.kind)));
+}
+
+function renderHistoryErrors() {
+  const d = HZ.data;
+  const errs = d.queries.flatMap((r) => r.errors.map((e) => ({ ...e, query: r.query, target: r.target }))).sort((a, b) => b.n - a.n);
+  $('#h-errors').innerHTML = errs.length
+    ? `<thead><tr><th>Query</th><th>Database</th><th>Code</th><th class="r">Count</th><th>Last message</th></tr></thead><tbody>${errs.slice(0, 100).map((e) => `<tr><td class="mono small">${esc(e.query)}</td><td>${esc(tlabel(e.target))}</td><td class="mono small">${esc(e.code)}</td><td class="r">${fmt.n(e.n)}</td><td class="err-text">${esc(e.message)}</td></tr>`).join('')}</tbody>`
+    : '<tbody><tr><td class="faint">No errors in this range.</td></tr></tbody>';
+}
+
+function renderLiveTimeline() {
   const e = S.state.engine;
-  if (S.eventsRendered === e.events.length + e.write_downtimes.length) return;
+  if (S.eventsRendered === e.events.length + e.write_downtimes.length && $('#live-tl')) return;
   S.eventsRendered = e.events.length + e.write_downtimes.length;
   const dts = e.write_downtimes;
   $('#panel-timeline').innerHTML = `
+    <div class="notice warn small" id="live-tl">The timeline is kept in memory only, so a restart or deploy clears it, and only the last 500 events are shown.
+      Set <code>LOADTEST_HISTORY_URL</code> to keep it in a database and browse all of it afterwards (loadtest/README.md, "Timeline and history").</div>
     <div class="card"><div class="card-head"><h2>Write pauses</h2><span class="faint small">From Pause writes to Resume writes</span></div>
       <div class="card-body flush table-wrap"><table class="t"><thead><tr><th>Paused</th><th>Resumed</th><th class="r">Duration</th><th>Resumed on</th></tr></thead><tbody>
       ${dts.length ? dts.map((d) => `<tr><td class="num">${fmt.clock(d.from)}</td><td class="num">${fmt.clock(d.to)}</td><td class="r">${fmt.dur(d.seconds)}</td><td>${esc(e.targets[d.target] ? e.targets[d.target].label : d.target)}</td></tr>`).join('') : '<tr><td class="faint" colspan="4">None yet.</td></tr>'}</tbody></table></div></div>
-    <div class="card"><div class="card-head"><h2>Timeline</h2><span class="faint small">Since the app started ${fmt.clock(e.started_at)}. Kept in memory: a restart clears it.</span></div>
+    <div class="card"><div class="card-head"><h2>Timeline</h2><span class="faint small">Since the app started ${fmt.clock(e.started_at)}</span></div>
       <div class="card-body"><div class="timeline">${[...e.events].reverse().map((x) => `<div class="ev"><span class="num">${fmt.clock(x.t)}</span><span class="faint">${esc(x.kind)}</span><span>${esc(x.text)}</span></div>`).join('')}</div></div></div>`;
 }
 

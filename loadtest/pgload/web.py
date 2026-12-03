@@ -9,8 +9,11 @@ Settings (environment):
   LOADTEST_TARGET               where traffic starts: heroku (default) or render
   LOADTEST_MAX_RPS              ceiling for the rate dial (default 2000)
   LOADTEST_CONCURRENCY          requests in flight, and load pool size, per database (default 32)
+  LOADTEST_CONN_HEADROOM        connections left free under the database user's limit (default 10)
   LOADTEST_STATEMENT_TIMEOUT_MS statement_timeout for load queries (default 5000)
   LOADTEST_STATS_INTERVAL       seconds between Postgres readouts (default 5)
+  LOADTEST_HISTORY_URL          a database of its own that keeps the timeline across restarts (optional)
+  LOADTEST_HISTORY_DAYS         days of history kept (default 30; 0 keeps everything)
 
 Access works like pg-migrate's web app (app/pgmigrate/auth.py, reused here):
 every request except /healthz needs a valid access token from Render's
@@ -21,6 +24,7 @@ need X-Loadtest-Request: 1, JSON, and a same-origin Origin.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import datetime
 import decimal
@@ -40,7 +44,8 @@ from starlette.responses import JSONResponse as _JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .engine import Engine
+from .engine import WINDOW, Engine
+from .history import History
 from .pgstats import Collector
 from .queries import ALL, KINDS
 from .targets import Target
@@ -105,11 +110,12 @@ def create_app(env: dict | None = None, *, authenticator: Authenticator | None =
     schema = get("LOADTEST_SCHEMA") or "public"
     concurrency = _int(get, "LOADTEST_CONCURRENCY", 32)
     timeout_ms = _int(get, "LOADTEST_STATEMENT_TIMEOUT_MS", 5000)
+    headroom = max(0, _int(get, "LOADTEST_CONN_HEADROOM", 10))
     targets: dict[str, Target] = {}
     for name, var in (("heroku", "HEROKU_DATABASE_URL"), ("render", "RENDER_DATABASE_URL")):
         if get(var):
             targets[name] = Target(name, LABELS[name], get(var), schema=schema, pool_size=concurrency,
-                                   statement_timeout_ms=timeout_ms)
+                                   statement_timeout_ms=timeout_ms, headroom=headroom)
     if not targets:
         raise SystemExit("Set HEROKU_DATABASE_URL and/or RENDER_DATABASE_URL.")
     first = (get("LOADTEST_TARGET") or "heroku").lower()
@@ -118,12 +124,29 @@ def create_app(env: dict | None = None, *, authenticator: Authenticator | None =
     engine = Engine(targets, active=first, max_rps=float(_int(get, "LOADTEST_MAX_RPS", 2000)),
                     concurrency=concurrency)
     collector = Collector(targets, schema, interval=float(_int(get, "LOADTEST_STATS_INTERVAL", 5)))
+    collector.on_event = engine.event
     validator = Validator(targets, schema)
+    history = None
+    if get("LOADTEST_HISTORY_URL"):
+        history = History(get("LOADTEST_HISTORY_URL"), retention_days=max(0, _int(get, "LOADTEST_HISTORY_DAYS", 30)),
+                          stats_interval=collector.interval)
+        history.attach(engine, collector)
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
         for t in targets.values():
             await t.open()
+        if history:
+            await history.open()
+            try:
+                events, series = await asyncio.wait_for(history.load_recent(WINDOW), timeout=15)
+                engine.restore(events, series)
+                log.info("history: restored %d events and %d seconds from before this start", len(events),
+                         len(series))
+            except Exception as e:  # noqa: BLE001 - run without the old timeline
+                history.error = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
+                log.warning("history: couldn't read the timeline from %s: %s", history.display, history.error)
+            history.start()
         engine.start()
         collector.start()
         try:
@@ -131,6 +154,8 @@ def create_app(env: dict | None = None, *, authenticator: Authenticator | None =
         finally:
             await engine.stop()
             await collector.stop()
+            if history:
+                await history.stop()
             for t in targets.values():
                 await t.close()
 
@@ -153,10 +178,47 @@ def create_app(env: dict | None = None, *, authenticator: Authenticator | None =
             "user": who(request), "schema": schema,
             "engine": engine.view(), "series": engine.series(seconds),
             "pg": collector.latest, "pg_history": collector.history,
+            "history": history.status() if history else {"enabled": False},
             "validation": {"running": v["running"], "progress": v["progress"],
                            "finished_at": (v["result"] or {}).get("finished_at"),
                            "summary": (v["result"] or {}).get("summary")},
         })
+
+    def _epoch(request: Request, key: str) -> float | None:
+        v = request.query_params.get(key)
+        return float(v) if v not in (None, "") else None
+
+    async def history_view(request: Request) -> Response:
+        if not history:
+            return err(404, "history is off: set LOADTEST_HISTORY_URL")
+        try:
+            t0, t1 = _epoch(request, "from"), _epoch(request, "to")
+            points = max(50, min(2000, int(request.query_params.get("points") or 600)))
+        except ValueError:
+            return err(400, "from and to are epoch seconds, points a whole number")
+        try:
+            return JSONResponse(await history.view(t0, t1, points))
+        except Exception as e:  # noqa: BLE001 - the history database may be down
+            log.warning("history: read failed: %s", e)
+            return err(503, f"can't read the history: {str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__}")
+
+    async def history_query(request: Request) -> Response:
+        if not history:
+            return err(404, "history is off: set LOADTEST_HISTORY_URL")
+        name = request.query_params.get("name") or ""
+        if name not in ALL:
+            return err(400, "unknown query")
+        try:
+            t0, t1 = _epoch(request, "from"), _epoch(request, "to")
+        except ValueError:
+            return err(400, "from and to are epoch seconds")
+        if t0 is None or t1 is None or t1 <= t0:
+            return err(400, "from and to are required, from before to")
+        try:
+            return JSONResponse(await history.query_view(name, t0, t1))
+        except Exception as e:  # noqa: BLE001
+            log.warning("history: read failed: %s", e)
+            return err(503, f"can't read the history: {str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__}")
 
     async def catalog(request: Request) -> Response:
         return JSONResponse({"kinds": KINDS, "queries": [q.describe() for q in ALL.values()]})
@@ -211,6 +273,7 @@ def create_app(env: dict | None = None, *, authenticator: Authenticator | None =
         Route("/", index), Route("/healthz", healthz),
         Route("/api/state", state), Route("/api/queries", catalog),
         Route("/api/validation", validation),
+        Route("/api/history", history_view), Route("/api/history/query", history_query),
         Route("/api/control", control, methods=["POST"]),
         Route("/api/validate", run_validation, methods=["POST"]),
         Mount("/static", StaticFiles(directory=STATIC), name="static"),
@@ -218,6 +281,7 @@ def create_app(env: dict | None = None, *, authenticator: Authenticator | None =
     app = Starlette(routes=routes, lifespan=lifespan, middleware=[Middleware(Guard, authenticator=authenticator)])
     app.state.engine, app.state.collector, app.state.validator = engine, collector, validator
     app.state.targets = targets
+    app.state.history = history
     return app
 
 

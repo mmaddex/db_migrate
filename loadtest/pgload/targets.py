@@ -7,6 +7,14 @@ search_path to the load-test schema plus wherever hstore and postgis live
 (heroku_ext on Heroku, usually public on Render), so the same SQL runs on
 both.
 
+The app shares the database user's connection limit with everything else that
+logs in as that user. During a rehearsal that is pg-migrate and Bucardo, which
+use the same Heroku credential. So before any traffic goes to a database, the
+load pool is capped at that limit minus the stats pool and a headroom left for
+the others (cap_load_pool). Spare connections are closed after 10 idle
+seconds, one at a time, so a burst doesn't keep the pool at its maximum for
+hours.
+
 Params holds what queries need to look realistic: the plan and seeded id
 ranges from loadtest_meta, current max ids, and samples of real values
 (emails, SKUs, names, store locations), refreshed every few minutes.
@@ -23,6 +31,7 @@ from urllib.parse import urlsplit
 
 import psycopg
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import AsyncConnectionPool
 
 from . import fuzz as F
@@ -33,32 +42,100 @@ log = logging.getLogger("pgload.targets")
 EXT_SCHEMAS = ("SELECT DISTINCT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
                "WHERE e.extname IN ('hstore', 'postgis', 'pg_stat_statements') ORDER BY 1")
 
+# The limit that applies to this user: its role's CONNECTION LIMIT (Heroku sets
+# one per plan; "too many connections for role"), else the server's
+# max_connections less the slots reserved for superusers and, on Postgres 16+,
+# for pg_use_reserved_connections. Superusers aren't held to a role limit.
+CONN_LIMIT = """
+SELECT r.rolconnlimit, r.rolsuper, current_setting('max_connections')::int,
+       current_setting('superuser_reserved_connections')::int,
+       coalesce(nullif(current_setting('reserved_connections', true), ''), '0')::int
+FROM pg_roles r WHERE r.rolname = current_user"""
+
+ADMIN_POOL_MAX = 3
+# psycopg_pool closes one spare connection per max_idle period (10 minutes by
+# default), so after a burst a 48-connection pool took 8 hours to shrink.
+LOAD_MAX_IDLE = 10.0
+ADMIN_MAX_IDLE = 30.0
+
+
+def connection_limit(rolconnlimit: int, rolsuper: bool, max_connections: int, superuser_reserved: int,
+                     reserved: int) -> dict:
+    """Connections this user may open, and where the number comes from."""
+    if rolconnlimit >= 0 and not rolsuper:
+        return {"limit": rolconnlimit, "source": "role"}
+    return {"limit": max(0, max_connections - (0 if rolsuper else superuser_reserved + reserved)),
+            "source": "server"}
+
+
+def cap_load_pool(concurrency: int, limit: int | None, headroom: int) -> int:
+    """Largest load pool that leaves the stats pool and `headroom` connections free under `limit`."""
+    if limit is None:
+        return max(1, concurrency)
+    return max(1, min(concurrency, limit - ADMIN_POOL_MAX - headroom))
+
 
 def redact(url: str) -> str:
-    """host:port/db with user, password and query removed."""
+    """host:port/db with user, password and options removed. Takes a URL or key=value conninfo."""
     try:
-        u = urlsplit(url)
-        return f"{u.hostname or '?'}{':' + str(u.port) if u.port else ''}{u.path or ''}"
-    except ValueError:
+        if "://" in url:
+            u = urlsplit(url)
+            return f"{u.hostname or '?'}{':' + str(u.port) if u.port else ''}{u.path or ''}"
+        d = conninfo_to_dict(url)
+        return f"{d.get('host') or '?'}{':' + str(d['port']) if d.get('port') else ''}/{d.get('dbname') or ''}"
+    except (ValueError, psycopg.Error):
         return "(unparseable URL)"
 
 
 class Target:
     def __init__(self, name: str, label: str, url: str, *, schema: str, pool_size: int,
-                 statement_timeout_ms: int):
+                 statement_timeout_ms: int, headroom: int = 10):
         self.name, self.label, self.url, self.schema = name, label, url, schema
         self.display = redact(url)
         self.statement_timeout_ms = statement_timeout_ms
+        self.concurrency = pool_size
+        self.headroom = headroom
+        self.conn_limit: dict | None = None  # {"limit", "source"} once read from the database
         kw = {"autocommit": True, "connect_timeout": 10}
         self.pool = AsyncConnectionPool(url, min_size=1, max_size=pool_size, open=False, timeout=5,
                                         configure=self._configure_load, name=f"load-{name}",
                                         kwargs={**kw, "application_name": f"pgload-{name}"},
-                                        reconnect_timeout=30, max_waiting=0)
-        self.admin = AsyncConnectionPool(url, min_size=0, max_size=3, open=False, timeout=15,
+                                        reconnect_timeout=30, max_waiting=0, max_idle=LOAD_MAX_IDLE)
+        self.admin = AsyncConnectionPool(url, min_size=0, max_size=ADMIN_POOL_MAX, open=False, timeout=15,
                                          configure=self._configure_admin, name=f"admin-{name}",
                                          kwargs={**kw, "application_name": f"pgload-{name}-stats"},
-                                         reconnect_timeout=30)
+                                         reconnect_timeout=30, max_idle=ADMIN_MAX_IDLE)
         self.params = Params(self)
+
+    @property
+    def pool_max(self) -> int:
+        """Load connections this target may use: concurrency, capped under the user's connection limit."""
+        return cap_load_pool(self.concurrency, self.conn_limit and self.conn_limit["limit"], self.headroom)
+
+    async def read_conn_limit(self, conn: psycopg.AsyncConnection) -> None:
+        """Read the user's connection limit and cap the load pool under it. Runs before any
+        traffic goes here (Params loads first), and again on every Params refresh."""
+        try:
+            cur = await conn.execute(CONN_LIMIT)
+            row = await cur.fetchone()
+        except psycopg.Error as e:
+            log.warning("%s: can't read the connection limit, so the load pool isn't capped: %s", self.name, e)
+            return
+        if not row:
+            return
+        limit = connection_limit(*row)
+        if limit != self.conn_limit:
+            self.conn_limit = limit
+            if self.pool_max < self.concurrency:
+                log.warning("%s: load pool capped at %d connections: the %s allows %d, less %d for stats and "
+                            "%d headroom (LOADTEST_CONN_HEADROOM)", self.name, self.pool_max,
+                            "user" if limit["source"] == "role" else "server", limit["limit"], ADMIN_POOL_MAX,
+                            self.headroom)
+        await self._apply_pool_size()
+
+    async def _apply_pool_size(self) -> None:
+        if self.pool.max_size != self.pool_max:
+            await self.pool.resize(1, self.pool_max)
 
     async def _search_path(self, conn: psycopg.AsyncConnection) -> None:
         cur = await conn.execute(EXT_SCHEMAS)
@@ -93,7 +170,14 @@ class Target:
         await self.admin.close()
 
     async def resize(self, size: int) -> None:
-        await self.pool.resize(1, max(1, size))
+        """Change the concurrency. The pool stays capped under the connection limit."""
+        self.concurrency = max(1, size)
+        await self._apply_pool_size()
+
+    def view(self) -> dict:
+        return {"label": self.label, "display": self.display, "params_ready": self.params.ready,
+                "params_error": self.params.s.error, "pool": self.pool.get_stats(), "pool_max": self.pool_max,
+                "conn_limit": self.conn_limit, "headroom": self.headroom, "stats_pool_max": ADMIN_POOL_MAX}
 
     async def set_statement_timeout(self, ms: int) -> None:
         """Applies to new connections; existing ones are recycled by draining the pool."""
@@ -154,6 +238,7 @@ class Params:
     async def _load(self) -> Samples:
         s = Samples()
         async with self.t.admin.connection() as conn:
+            await self.t.read_conn_limit(conn)
             cur = await conn.execute("SELECT key, value FROM loadtest_meta WHERE key IN ('plan', 'seeded')")
             meta = dict(await cur.fetchall())
             if "plan" not in meta:

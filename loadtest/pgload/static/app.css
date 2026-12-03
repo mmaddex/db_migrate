@@ -16,6 +16,7 @@
   --seq-1: #84b9f3; --seq-2: #257de0; --seq-3: #0f4a96;
   --status-critical: #dc3c3d; --status-shed: #f18a59; --status-good: #0aac23;
   --band-heroku: rgba(37, 125, 224, 0.06); --band-render: rgba(244, 114, 48, 0.08);
+  --brush: rgba(108, 53, 245, 0.14);
   --font-default: 'PP Neue Montreal', 'Manrope', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'PP Neue Montreal Mono', 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius-button: 2px; --radius-control: 4px; --radius-card: 8px;
@@ -34,6 +35,7 @@
     --seq-1: #1757ac; --seq-2: #338ced; --seq-3: #84b9f3;
     --status-critical: #dc3c3d; --status-shed: #fbb315; --status-good: #0aac23;
     --band-heroku: rgba(51, 140, 237, 0.08); --band-render: rgba(231, 102, 36, 0.10);
+    --brush: rgba(179, 177, 250, 0.20);
     color-scheme: dark;
   }
 }
@@ -49,6 +51,7 @@
   --seq-1: #1757ac; --seq-2: #338ced; --seq-3: #84b9f3;
   --status-critical: #dc3c3d; --status-shed: #fbb315; --status-good: #0aac23;
   --band-heroku: rgba(51, 140, 237, 0.08); --band-render: rgba(231, 102, 36, 0.10);
+  --brush: rgba(179, 177, 250, 0.20);
   color-scheme: dark;
 }
 
@@ -187,6 +190,7 @@ pre.code { background: var(--code-bg); color: var(--code-text); padding: 10px 12
 /* ---------------------------------------------------------------- charts */
 .chart { position: relative; }
 .chart canvas { display: block; width: 100%; }
+.chart canvas.brushable { cursor: crosshair; user-select: none; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
 .legend span { display: inline-flex; gap: 6px; align-items: center; }
 .legend .line { width: 14px; height: 2px; display: inline-block; }
@@ -222,3 +226,18 @@ pre.code { background: var(--code-bg); color: var(--code-text); padding: 10px 12
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 .timeline { display: flex; flex-direction: column; }
 .timeline .ev { display: grid; grid-template-columns: 90px 110px minmax(0, 1fr); gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+
+/* -------------------------------------------------------------- history */
+input[type="datetime-local"].input { font-variant-numeric: tabular-nums; padding: 2px 6px; font-size: 12.5px; }
+.scroll-y { max-height: 560px; overflow-y: auto; }
+#h-events { max-height: 480px; overflow-y: auto; padding: 0 16px; }
+.timeline button.ev { font: inherit; color: inherit; background: none; border: 0; border-bottom: 1px solid var(--border);
+  text-align: left; cursor: pointer; width: 100%; }
+.timeline button.ev:hover { background: var(--row-hover); }
+.timeline.wide .ev { grid-template-columns: 150px 90px minmax(0, 1fr); }
+.ev-note { padding: 8px 0; }
+#h-kinds { flex-wrap: wrap; }
+@media (max-width: 560px) {
+  .timeline .ev, .timeline.wide .ev { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  input[type="datetime-local"].input { width: 100%; }
+}

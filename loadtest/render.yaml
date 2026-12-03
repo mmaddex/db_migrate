@@ -16,6 +16,20 @@
 #                         migration's "Render database URL" has. Use the
 #                         internal URL when this service is in the database's
 #                         region. That user can only read until cutover.
+#
+# The Blueprint also creates a small database, pg-loadtest-history, where the
+# app keeps its timeline so a restart or deploy doesn't lose it. It is the
+# app's own: don't point LOADTEST_HISTORY_URL at Heroku or Render.
+databases:
+  - name: pg-loadtest-history
+    plan: 0.1c-256mb
+    region: virginia
+    postgresMajorVersion: "17"
+    # About 100 MB a day while traffic runs; 30 days of it fits.
+    diskSizeGB: 5
+    # Internal connections only: the app is the only client.
+    ipAllowList: []
+
 services:
   - type: web
     name: pg-loadtest
@@ -44,7 +58,17 @@ services:
         value: "2000"
       # Requests in flight per database, and its connection pool size. Needs
       # about rate x latency: 2,000 req/s at 15 ms over the internet is 30.
+      # The pool never goes above the database user's connection limit less
+      # 3 for Postgres readouts and LOADTEST_CONN_HEADROOM (default 10) for
+      # pg-migrate, Bucardo and anything else that shares the user.
       - key: LOADTEST_CONCURRENCY
         value: "48"
       - key: LOADTEST_STATEMENT_TIMEOUT_MS
         value: "5000"
+      - key: LOADTEST_HISTORY_URL
+        fromDatabase:
+          name: pg-loadtest-history
+          property: connectionString
+      # Days of timeline kept; 0 keeps everything.
+      - key: LOADTEST_HISTORY_DAYS
+        value: "30"

@@ -4,6 +4,10 @@ Everything here is cheap: catalog and pg_stat_* views, plus max(id) through
 primary keys. Rates (commits/s, scans/s) come from the difference between
 two polls. Each database is polled on its own small pool, so a slow or
 unreachable one doesn't hold up the other or the load.
+
+Every sample goes to on_sample (the history saves it), and on_event hears when
+polling a database starts failing and when it recovers, so outages such as
+"too many connections" show up on the timeline.
 """
 
 from __future__ import annotations
@@ -105,6 +109,9 @@ class Collector:
         self._static: dict[str, dict] = {}
         self._task: asyncio.Task | None = None
         self.history: dict[str, list] = {k: [] for k in targets}
+        self.on_sample = None  # (target name, snapshot)
+        self.on_event = None  # (kind, text)
+        self._ok: dict[str, bool | None] = {k: None for k in targets}
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop(), name="pgload-stats")
@@ -130,6 +137,9 @@ class Collector:
             snap.update(ok=True, error=None, at=started, poll_ms=(time.time() - started) * 1000)
             self._rates(name, snap)
             self.latest[name] = snap
+            self._status(name, True)
+            if self.on_sample:
+                self.on_sample(name, snap)
             h = self.history[name]
             h.append({"t": started, "tps": snap["rates"].get("commits"), "rollbacks": snap["rates"].get("rollbacks"),
                       "active": snap["activity"]["active"], "hit": snap["rates"].get("cache_hit"),
@@ -140,6 +150,15 @@ class Collector:
             msg = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
             prev = self.latest.get(name) or {}
             self.latest[name] = {**prev, "ok": False, "error": msg, "error_at": started}
+            self._status(name, False, msg)
+
+    def _status(self, name: str, ok: bool, error: str = "") -> None:
+        was, self._ok[name] = self._ok[name], ok
+        if was == ok or (ok and was is None) or not self.on_event:
+            return
+        label = self.targets[name].label
+        self.on_event("stats", f"{label}: Postgres readouts recovered" if ok
+                      else f"{label}: Postgres readouts failing: {error}")
 
     async def _snapshot(self, t: Target) -> dict:
         snap: dict = {}
@@ -154,6 +173,7 @@ class Collector:
 
             info = self._static.get(t.name)
             if not info or time.time() - info["at"] > 60:
+                await t.read_conn_limit(conn)  # caps the load pool before traffic goes there
                 v, num, coll, ctype, enc, size, user, maxconn = await one(DB_INFO)
                 q = next(sql for floor, sql in sorted(COLLATION_INFO.items(), reverse=True) if num >= floor)
                 prov, loc, cver, aver = await one(q)
