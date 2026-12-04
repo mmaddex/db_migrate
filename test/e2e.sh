@@ -252,6 +252,36 @@ if [ "$(admin_dst -c "SELECT rolsuper FROM pg_roles WHERE rolname = 'migrator'")
   grep -q 'permission denied for table spatial_ref_sys' <<<"$err" || fail "the app role's attempt at the custom SRID SQL: $err"
   [ "$(admin_dst -c "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'")" = 0 ] || fail "the refused SQL left PostGIS on Render"
 fi
+# Run it for me: preflight saved that SQL for fix.sh under its hash, and
+# nothing only Render support can run. fix.sh runs it as [render] in one
+# transaction: as a superuser it adds the SRID; as migrator it's refused like
+# above and leaves nothing behind.
+fixes="$(mig cat /var/lib/migrate/artifacts/fixes/fixes.json)"
+srid_sha="$(printf '%s' "$srid_sql" | sha256sum | cut -d' ' -f1)"
+[ "$(jq -r --arg s "$srid_sha" '.[] | select(.sha == $s) | .db + " " + .sql' <<<"$fixes")" = "render $srid_sql" ] \
+  || { echo "$fixes"; fail "preflight didn't save the custom SRID SQL for Run it for me"; }
+jq -e 'any(.[]; .sql | test("ALTER USER|DROP ROLE"))' <<<"$fixes" >/dev/null && fail "preflight offers to run SQL only Render support can: $fixes"
+set +e
+out="$(mig /opt/migrate/fix.sh run --expect "$srid_sha" 2>&1)"; rc=$?
+out2="$(mig /opt/migrate/fix.sh run --confirm --expect "$(printf 'f%.0s' $(seq 64))" 2>&1)"; rc2=$?
+out3="$(mig /opt/migrate/fix.sh run --confirm --expect "$srid_sha" 2>&1)"; rc3=$?
+set -e
+[ $rc -ne 0 ] || fail "fix.sh ran without --confirm"
+[ $rc2 -ne 0 ] && grep -q "the latest preflight doesn't offer this SQL" <<<"$out2" || { echo "$out2"; fail "fix.sh ran SQL preflight didn't offer"; }
+if [ "$(dst -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")" = t ]; then
+  [ $rc3 = 0 ] && grep -q '^INSERT 0 1' <<<"$out3" && grep -q '=== Render: done' <<<"$out3" \
+    || { echo "$out3"; fail "fix.sh as $STEP_ROLE, a superuser, didn't add the SRID"; }
+  [ "$(dst -c "SELECT count(*) FROM public.spatial_ref_sys WHERE srid = 910001")" = 1 ] || fail "fix.sh succeeded without adding SRID 910001"
+  set +e; out3="$(mig /opt/migrate/fix.sh run --confirm --expect "$srid_sha" 2>&1)"; rc3=$?; set -e
+  [ $rc3 -ne 0 ] && grep -q "the latest preflight doesn't offer this SQL" <<<"$out3" || { echo "$out3"; fail "fix.sh ran the same SQL twice without a preflight in between"; }
+  pass "fix.sh ran the SQL preflight saved, as $STEP_ROLE, and only once"
+else
+  [ $rc3 -ne 0 ] && grep -q 'permission denied for table spatial_ref_sys' <<<"$out3" && grep -q 'ask Render support to run the SQL' <<<"$out3" \
+    || { echo "$out3"; fail "fix.sh as $STEP_ROLE: expected permission denied and the Render support hint"; }
+  [ "$(admin_dst -c "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'")" = 0 ] || fail "the failed fix.sh left PostGIS on Render"
+  pass "fix.sh as $STEP_ROLE was refused, kept nothing, and said to ask Render support"
+fi
+grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$out$out2$out3" && fail "fix.sh output leaked a password"
 admin_dst -c "$srid_sql" >/dev/null
 admin_dst -c "$srid_sql" >/dev/null || fail "the custom SRID SQL can't run twice"
 [ "$(admin_dst -c "SELECT auth_name || ' ' || srtext FROM public.spatial_ref_sys WHERE srid = 910001")" = "pgm LOCAL_CS[\"pg-migrate's test grid\"]" ] \

@@ -128,18 +128,6 @@ check_expect() {
   log "the SQL matches the runbook's (sha256 $have)"
 }
 
-# Runs a SQL file with psql, printing each statement before it runs and its
-# result (command tag, notices, errors, time) after.
-run_sql() { # run_sql <service> <label> <file>
-  local rc=0
-  say ""
-  say "=== $2: psql -f $(basename "$3")"
-  PGOPTIONS="-c client_min_messages=notice" psql -X --no-psqlrc -v ON_ERROR_STOP=1 -d "$1" \
-    -c '\timing on' -c '\set ECHO all' -f "$3" </dev/null 2>&1 | redact || rc=$?
-  if [ $rc = 0 ]; then say "=== $2: done"; else say "=== $2: failed (psql exit $rc)"; fi
-  return $rc
-}
-
 case "$cmd" in
   plan)
     plan

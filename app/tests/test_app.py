@@ -4,6 +4,7 @@ Postgres for its own state."""
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
 import json
 import shlex
 import uuid
@@ -923,6 +924,88 @@ async def test_keys_plan_from_preflight_and_run_only_the_sql_shown(database_url)
         await wait_job(c, "acme", "drop_keys")
         assert any(x[0] == "exec" and x[2] == f"/opt/migrate/job.sh start keys.sh drop --confirm --expect {DROP_SHA}"
                    for x in ops.calls)
+
+
+# ------------------------------------------------- SQL in preflight warnings
+SRID_SQL = ("INSERT INTO public.spatial_ref_sys (srid, auth_name, auth_srid, srtext, proj4text) VALUES "
+            "(910001, 'pgload', '910001', 'PROJCS[\"x\"]', '+proj=tmerc') ON CONFLICT (srid) DO NOTHING;")
+SRID_SHA = hashlib.sha256(SRID_SQL.encode()).hexdigest()
+SUPPORT_SQL = 'ALTER USER "migration_super_user" WITH SUPERUSER;'
+
+
+def fixes_handler(fixes: list, outputs: dict):
+    """remote_script_handler, plus preflight's fixes.json."""
+    inner = remote_script_handler(outputs)
+
+    def handle(sid, cmd):
+        if cmd.startswith("cat /var/lib/migrate/artifacts/fixes/fixes.json"):
+            return ExecResult(0, json.dumps(fixes), "")
+        return inner(sid, cmd)
+    return handle
+
+
+async def test_run_it_for_me_runs_only_sql_a_preflight_warning_showed(database_url):
+    """Preflight's fixes.json lists the SQL the app may run; the app keeps only
+    entries the report shows exactly, with a matching hash. Run it for me runs
+    fix.sh with that hash, refuses any other, and preflight runs again after."""
+    other = "SELECT 1;"
+    fixes = [{"sha": SRID_SHA, "db": "render", "sql": SRID_SQL},
+             # Not shown in the report, a hash that doesn't match, an unknown database:
+             {"sha": hashlib.sha256(other.encode()).hexdigest(), "db": "render", "sql": other},
+             {"sha": "b" * 64, "db": "render", "sql": SUPPORT_SQL},
+             {"sha": hashlib.sha256(SUPPORT_SQL.encode()).hexdigest(), "db": "elsewhere", "sql": SUPPORT_SQL}]
+    ops = FakeOps()
+    ops.exec_handler = fixes_handler(fixes, {
+        "preflight.sh": (f"BLOCKER: To fix, ask Render support to run `{SUPPORT_SQL}`, then run preflight again.\n"
+                         f"WARN:    Heroku's public.spatial_ref_sys has 1 custom SRID(s). To fix, run this on Render, "
+                         f"then run preflight again: `{SRID_SQL}` If Render answers permission denied, ask support.\n"
+                         "RESULT: fail (1 blocker(s), 1 warning(s))\n", 1),
+        "fix.sh": (f"=== Render: psql -f {SRID_SHA}.sql\nINSERT 0 1\n=== Render: done\n", 0)})
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        await _new_sandbox(app, ops, idle=0)
+        r = await c.post("/api/migrations/acme/actions/run_fix", json={"confirm": "acme", "expect": SRID_SHA})
+        assert r.status_code == 409 and "preflight" in r.json()["error"]
+
+        await c.post("/api/migrations/acme/actions/preflight", json={})
+        await wait_job(c, "acme", "preflight")
+        v = (await c.get("/api/migrations/acme")).json()
+        assert v["preflight"]["fixes"] == [{"sha": SRID_SHA, "db": "render", "sql": SRID_SQL}]
+
+        # It changes Render: typed confirmation, and only SQL the preflight offered.
+        assert (await c.post("/api/migrations/acme/actions/run_fix", json={"expect": SRID_SHA})).status_code == 400
+        for bad in ("b" * 64, hashlib.sha256(other.encode()).hexdigest(), ["x"], None):
+            r = await c.post("/api/migrations/acme/actions/run_fix", json={"confirm": "acme", "expect": bad})
+            assert r.status_code == 409, bad
+        r = await c.post("/api/migrations/acme/actions/run_fix", json={"confirm": "acme", "expect": SRID_SHA})
+        assert r.status_code == 202
+        job = await wait_job(c, "acme", "run_fix")
+        assert job["state"] == "succeeded"
+        starts = [x[2] for x in ops.calls if x[0] == "exec" and "job.sh start fix.sh" in x[2]]
+        assert starts == [f"/opt/migrate/job.sh start fix.sh run --confirm --expect {SRID_SHA}"]
+        log = (await c.get(f"/api/migrations/acme/jobs/{job['id']}/log")).json()["text"]
+        assert "INSERT 0 1" in log and "queued Run preflight to check the result" in log
+        await wait_for("a second preflight", lambda: _n_migration_jobs(c, "preflight", 2))
+
+
+async def test_a_failed_run_it_for_me_queues_no_preflight(database_url):
+    ops = FakeOps()
+    ops.exec_handler = fixes_handler([{"sha": SRID_SHA, "db": "render", "sql": SRID_SQL}], {
+        "preflight.sh": (f"WARN:    run this on Render: `{SRID_SQL}`\nRESULT: pass (0 blocker(s), 1 warning(s))\n", 0),
+        "fix.sh": ("ERROR:  permission denied for table spatial_ref_sys\n", 1)})
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        await _new_sandbox(app, ops, idle=0)
+        await c.post("/api/migrations/acme/actions/preflight", json={})
+        await wait_job(c, "acme", "preflight")
+        r = await c.post("/api/migrations/acme/actions/run_fix", json={"confirm": "acme", "expect": SRID_SHA})
+        assert r.status_code == 202
+        job = await wait_job(c, "acme", "run_fix")
+        assert job["state"] == "failed"
+        log = (await c.get(f"/api/migrations/acme/jobs/{job['id']}/log")).json()["text"]
+        assert "permission denied" in log and "queued Run preflight" not in log
+        jobs = (await c.get("/api/migrations/acme")).json()["jobs"]
+        assert [j["action"] for j in jobs].count("preflight") == 1
 
 
 async def _n_migration_jobs(c, action, n):

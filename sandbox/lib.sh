@@ -260,6 +260,20 @@ psql_super() { _psql -At -F $'\t' -d "service=render_super" "$@"; }
 # Local control database (Bucardo's), over the unix socket.
 psql_ctl() { _psql -At -F $'\t' -h "$PG_SOCKET_DIR" -U postgres -d "${CTL_DB:-bucardo}" "$@"; }
 
+# Runs a SQL file with psql, printing each statement before it runs and its
+# result (command tag, notices, errors, time) after. Extra arguments go to
+# psql, e.g. --single-transaction. keys.sh and fix.sh run reviewed SQL with it.
+run_sql() { # run_sql <service> <label> <file> [psql args...]
+  local svc="$1" label="$2" file="$3" rc=0
+  shift 3
+  say ""
+  say "=== $label: psql -f $(basename "$file")"
+  PGOPTIONS="-c client_min_messages=notice" psql -X --no-psqlrc -v ON_ERROR_STOP=1 -d "$svc" "$@" \
+    -c '\timing on' -c '\set ECHO all' -f "$file" </dev/null 2>&1 | redact || rc=$?
+  if [ $rc = 0 ]; then say "=== $label: done"; else say "=== $label: failed (psql exit $rc)"; fi
+  return $rc
+}
+
 # SQL array literal of the configured schemas: ARRAY['public','app'].
 schemas_sql() {
   local out="" s

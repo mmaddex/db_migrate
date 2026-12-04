@@ -177,6 +177,14 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
      PostGIS, preflight finds them with the filter PostGIS registers for
      `spatial_ref_sys` and warns about each custom SRID Render lacks. The
      warning includes SQL that adds them on Render.
+   - **SQL in warnings.** A warning whose fix is SQL the migration's own
+     roles can run (the custom SRIDs, or moving an extension Render has in
+     another schema) offers **Run it for me** next to **Copy SQL**.
+     Preflight saves that SQL in the sandbox under its sha256
+     (`artifacts/fixes/`), and `fix.sh` runs the saved file whose hash the
+     page sent, in one transaction, as the role the steps log in as. The
+     app accepts only a hash the latest preflight offered, and preflight
+     runs again afterwards. SQL that needs Render support gets no button.
    - **Replication keys.** A table needs a primary key, or a unique index
      without a predicate or expressions whose columns hold no NULLs. For the
      others, `keys.sh` writes SQL that adds a surrogate key without locking

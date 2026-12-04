@@ -308,6 +308,14 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
             if b.get("expect") != sha:
                 return err(409, "the SQL changed since this page showed it: review it again, then retry")
             data = {"args": ["--expect", sha]}
+        if a.name == "run_fix":
+            # SQL from a preflight warning: the page sends the hash of the SQL it
+            # showed, which must be one the latest preflight offered, and fix.sh
+            # runs the file preflight saved under that hash, never SQL from here.
+            shas = {f.get("sha") for f in (m.get("preflight") or {}).get("fixes") or [] if isinstance(f, dict)}
+            if not isinstance(b.get("expect"), str) or b["expect"] not in shas:
+                return err(409, "the latest preflight doesn't offer this SQL: review its warnings again, then retry")
+            data = {"args": ["--expect", b["expect"]]}
         if a.name == "create_sandbox" and m.get("torn_down_at") and await store.has_job(m["id"], "start_sync"):
             # Torn down after a sync means after cutover and Clean up Heroku: the
             # app may be live on Render, and a new sandbox's steps could copy over it.

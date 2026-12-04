@@ -216,7 +216,8 @@ pre.sql {
   margin: 0; background: var(--code-bg); color: var(--code-text); font-family: var(--font-mono); font-size: 12px; line-height: 18px;
   padding: 10px 12px; border-radius: var(--radius-control); max-height: 320px; overflow: auto; white-space: pre; tab-size: 2;
 }
-/* A statement inside a preflight message, with its Copy button. */
+/* A statement inside a preflight message, with its Copy button (and Run it
+   for me, when the app can run it). */
 .sql-snippet { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .sql-snippet pre.sql { flex: 1; min-width: 0; }
 
@@ -271,5 +272,8 @@ ul.plain { margin: 0; padding-left: 18px; display: flex; flex-direction: column;
 .dialog-body label.check { display: flex; gap: 8px; align-items: flex-start; color: var(--text); }
 .dialog.wide { width: min(880px, calc(100vw - 32px)); }
 .dialog-body pre.sql { max-height: min(420px, 50vh); }
+/* One-line SQL to review before it runs (Run it for me on a preflight
+   warning): wrapped, so it reads without scrolling sideways. */
+pre.sql.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .toast { position: fixed; bottom: 24px; right: 24px; max-width: 420px; z-index: 20; }

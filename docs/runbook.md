@@ -29,9 +29,21 @@ page; its output streams into **Activity** and stays there.
    IP in the Render database's **Inbound IP rules**.
 4. **Run preflight.** Fix every blocker and rerun until it passes. Read the
    warnings: a collation difference means someone must accept the change in
-   sort order. A warning about custom SRIDs (rows added to PostGIS's
-   `spatial_ref_sys`, which isn't migrated) comes with SQL: run it on Render,
-   or have Render support run it if Render answers `permission denied`.
+   sort order. Some warnings come with SQL to run on Render: one about
+   custom SRIDs (rows added to PostGIS's `spatial_ref_sys`, which isn't
+   migrated), and one about an extension Render has in another schema than
+   Heroku. Each has **Copy SQL** and **Run it for me** (see below). If Render
+   answers `permission denied`, have Render support run the SQL.
+
+   **Run it for me** on a warning runs that SQL on Render. Type the
+   migration's name to confirm, in a dialog that shows the SQL. The app
+   runs the copy preflight saved under that SQL's hash, never SQL from the
+   page, and only if the latest preflight offered it. It logs in as the role
+   the steps use (`migration_super_user` once preflight set it up) and runs
+   the SQL in one transaction, so a statement that fails leaves nothing
+   behind. Activity shows each statement with its result. Preflight then
+   runs again by itself. SQL only Render support can run, such as making
+   `migration_super_user` a superuser, gets no button.
 5. **Replication keys**, only if preflight reports tables without a primary
    key. See below.
 

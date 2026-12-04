@@ -9,6 +9,8 @@ or restart of the web app resumes the job instead of losing it:
     then tails their log by byte offset and polls their exit status.
   * Replication keys (keys.sh): preflight plans them; Add and Remove run
     the SQL the runbook showed, and only that SQL (its hash goes along).
+  * SQL in preflight's warnings (fix.sh): preflight saves what the app may
+    run for people (fixes.json); Run it for me runs one by its hash.
   * Sandbox lifecycle steps (create, teardown, artifacts, snapshot) call the
     Render API and record IDs as they go.
   * Between steps a migration sandbox suspends: Render suspends it after
@@ -67,6 +69,9 @@ ACTIONS: list[Action] = [
     # Changes Heroku's tables (adds a column), so it's confirmed like the
     # destructive steps.
     Action("add_keys", "Add replication keys", "remote", "keys.sh", ("add", "--confirm"), destructive=True),
+    # Runs SQL a preflight warning showed, by its hash (fix.sh); confirmed the
+    # same way, because it changes a database.
+    Action("run_fix", "Run SQL from preflight", "remote", "fix.sh", ("run", "--confirm"), destructive=True),
     Action("schema", "Load schema", "remote", "schema.sh"),
     Action("start_sync", "Start sync", "remote", "start_sync.sh"),
     Action("build_indexes", "Build indexes", "remote", "build_indexes.sh"),
@@ -90,6 +95,9 @@ ARTIFACT_LIMIT = 200 * 1024 * 1024
 # keys.sh's plan: which tables need a replication key, and the SQL that adds
 # or removes them. Written by preflight, and again after Add or Remove.
 KEYS_PLAN = "/var/lib/migrate/artifacts/keys/plan.json"
+# The SQL preflight's warnings offer that the app may run (fix.sh).
+FIXES = "/var/lib/migrate/artifacts/fixes/fixes.json"
+FIX_DBS = {"render", "heroku"}
 SUPERUSER_CHECK = "/opt/migrate/remove_superuser.sh"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -226,12 +234,13 @@ class Engine:
             # keys.sh plans again when it finishes, whatever happened, so the
             # runbook shows the SQL for the databases as they are now.
             await self.record_keys_plan(ctx)
-        if action and action.name == "add_keys" and state == "succeeded":
+        if action and action.name in ("add_keys", "run_fix") and state == "succeeded":
             # Preflight decides whether the runbook can go on: run it now.
             pf = BY_NAME["preflight"]
             await self.store.create_job(migration_id=mid, action=pf.name, label=pf.label, read_only=True,
                                         started_by=ctx.job.get("started_by"))
-            await self.note(ctx, "queued Run preflight to check the new keys")
+            await self.note(ctx, "queued Run preflight to check the new keys" if action.name == "add_keys"
+                            else "queued Run preflight to check the result")
         if action and action.name == "cleanup_source" and state == "succeeded":
             await self.store.update_migration(mid, cleanup_done_at=datetime.now(timezone.utc))
 
@@ -314,8 +323,31 @@ class Engine:
                 saw_result = True
         if saw_result:
             p["passed"] = state == "succeeded" and not p["blockers"]
+            p["fixes"] = await self.read_fixes(ctx, p)
             await self.store.update_migration(ctx.migration["id"], preflight=p)
             await self.record_keys_plan(ctx)
+
+    async def read_fixes(self, ctx: Ctx, p: dict) -> list[dict]:
+        """The SQL in preflight's report that Run it for me may run (fix.sh's
+        fixes.json): only entries whose SQL the report shows exactly, between
+        backticks, so the page shows what would run."""
+        try:
+            r = await self.ops.exec(ctx.migration.get("sandbox_id"), f"cat {FIXES} 2>/dev/null", timeout=60)
+            raw = json.loads(r.stdout) if r.ok and r.stdout.strip() else []
+        except (OpsError, ValueError) as e:
+            await self.note(ctx, f"WARN could not read the SQL preflight offers to run: {e}")
+            return []
+        shown = {part for line in p["blockers"] + p["warnings"] + p["info"]
+                 for i, part in enumerate(line.split("`")) if i % 2 and line.count("`") % 2 == 0}
+        out = []
+        for f in raw if isinstance(raw, list) else []:
+            if not isinstance(f, dict):
+                continue
+            sha, db, sql = f.get("sha"), f.get("db"), f.get("sql")
+            if (isinstance(sha, str) and SHA256.match(sha) and db in FIX_DBS and isinstance(sql, str)
+                    and sql in shown and hashlib.sha256(sql.encode()).hexdigest() == sha):
+                out.append({"sha": sha, "db": db, "sql": sql})
+        return out
 
     async def record_keys_plan(self, ctx: Ctx) -> None:
         """Saves keys.sh's plan.json on the migration (keys_plan). Kept as it

@@ -47,7 +47,11 @@ JOB_DIR="$WORK_DIR/jobs"
 # Why each index build failed in the latest Build indexes run, for status.sh:
 # index, time, error, one tab-separated line per failure.
 INDEX_FAILURES="$STATE_DIR/index_failures.tsv"
-export WORK_DIR LOG_DIR ARTIFACT_DIR STATE_DIR JOB_DIR INDEX_FAILURES
+# SQL preflight's warnings offer that the app can run (Run it for me): one
+# <sha256>.sql file each, and fixes.json listing them. Each preflight
+# replaces them; fix.sh runs one only by its hash.
+FIX_DIR="$ARTIFACT_DIR/fixes"
+export WORK_DIR LOG_DIR ARTIFACT_DIR STATE_DIR JOB_DIR INDEX_FAILURES FIX_DIR
 
 # Local control cluster for Bucardo. Kept outside WORK_DIR so artifact
 # downloads never include it.

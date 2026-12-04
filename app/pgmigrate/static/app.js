@@ -862,13 +862,18 @@ function drawStatus(v) {
 }
 
 // Preflight puts SQL between backticks: show each statement as a block with a
-// Copy button. Text with an unpaired backtick is shown as it is.
-function withSql(text) {
+// Copy button. Text with an unpaired backtick is shown as it is. SQL the app
+// can run for people (preflight's fixes, matched by their exact text) also
+// gets Run it for me, enabled while canRun.
+function withSql(text, fixes = [], canRun = false) {
   const parts = String(text).split('`');
   if (parts.length % 2 === 0) return esc(text);
-  return parts.map((part, i) => (i % 2
-    ? `<div class="sql-snippet"><pre class="sql">${esc(part)}</pre><button class="btn btn-sm btn-ghost" type="button" data-copy-sql>Copy SQL</button></div>`
-    : esc(part))).join('');
+  return parts.map((part, i) => {
+    if (!(i % 2)) return esc(part);
+    const fix = fixes.find((f) => f.sql === part);
+    return `<div class="sql-snippet"><pre class="sql">${esc(part)}</pre><button class="btn btn-sm btn-ghost" type="button" data-copy-sql>Copy SQL</button>${fix
+      ? `<button class="btn btn-sm btn-secondary" type="button" data-fix="${esc(fix.sha)}" ${canRun ? '' : 'disabled'}>Run it for me</button>` : ''}</div>`;
+  }).join('');
 }
 
 function drawPreflight(v) {
@@ -876,13 +881,18 @@ function drawPreflight(v) {
   $('#d-preflight-card').hidden = !p;
   if (!p) return;
   $('#d-preflight-at').textContent = ago(p.at);
-  const list = (items) => `<ul class="plain">${items.map((x) => `<li>${withSql(x)}</li>`).join('')}</ul>`;
+  const canRun = usable(v) && !v.active_job;
+  const list = (items) => `<ul class="plain">${items.map((x) => `<li>${withSql(x, p.fixes || [], canRun)}</li>`).join('')}</ul>`;
   if (!patch($('#d-preflight'), `
     ${p.passed ? '<div class="notice ok">Passed. No blockers.</div>' : `<div class="notice bad"><strong>Blocked</strong>${list(p.blockers)}</div>`}
     ${p.warnings.length ? `<div class="notice warn"><strong>Warnings</strong>${list(p.warnings)}</div>` : ''}
     ${p.info.length ? `<details data-key="preflight-details"><summary>Details (${p.info.length})</summary>${list(p.info)}</details>` : ''}`)) return;
   $('#d-preflight').querySelectorAll('[data-copy-sql]').forEach((b) => b.addEventListener('click',
     () => copyText(b.previousElementSibling.textContent)));
+  $('#d-preflight').querySelectorAll('[data-fix]').forEach((b) => b.addEventListener('click', () => {
+    const fix = ((lastDetail && lastDetail.preflight && lastDetail.preflight.fixes) || []).find((f) => f.sha === b.dataset.fix);
+    if (fix) runAction(v.id, 'run_fix', { fix });
+  }));
 }
 
 function jobChip(j) {
@@ -1000,10 +1010,22 @@ function keysConfirm(action, plan) {
       then its column, which takes a brief exclusive lock.</p><pre class="sql">${esc(plan.drop_sql)}</pre>` };
 }
 
+// Run it for me on SQL a preflight warning shows: the request carries the hash
+// of the SQL shown here, and fix.sh runs preflight's own copy with that hash.
+function fixConfirm(fix) {
+  const db = fix.db === 'heroku' ? 'Heroku' : 'Render';
+  return { wide: true, expect: fix.sha, title: `Run this SQL on ${db}`,
+    body: `<p>Runs this SQL on ${db} in one transaction, as the role the migration's steps log in as. If a statement
+      fails, none of it takes effect. Each statement and its result appear under Activity; preflight runs again
+      afterwards.</p><pre class="sql wrap">${esc(fix.sql)}</pre>` };
+}
+
 async function runAction(id, action, opts = {}) {
   const force = !!opts.force && action === 'teardown';
   const keys = ['add_keys', 'drop_keys'].includes(action);
-  const c = keys ? keysConfirm(action, (lastDetail && lastDetail.keys_plan) || {}) : CONFIRM[force ? 'teardown_force' : action];
+  if (action === 'run_fix' && !opts.fix) return;
+  const c = keys ? keysConfirm(action, (lastDetail && lastDetail.keys_plan) || {})
+    : action === 'run_fix' ? fixConfirm(opts.fix) : CONFIRM[force ? 'teardown_force' : action];
   let confirmValue = '';
   if (c) {
     const ok = await confirmDialog(c.title, c.body, id, c.wide);
@@ -1011,7 +1033,7 @@ async function runAction(id, action, opts = {}) {
     confirmValue = id;
   }
   const body = force ? { confirm: confirmValue, force: true } : { confirm: confirmValue };
-  if (keys) body.expect = c.expect;
+  if (keys || action === 'run_fix') body.expect = c.expect;
   try {
     const job = await api('POST', `/api/migrations/${id}/actions/${action}`, body);
     selectedJob = job.id;
