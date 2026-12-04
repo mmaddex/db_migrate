@@ -401,7 +401,7 @@ grep -q "INFO: *Render has the custom SRIDs in Heroku's public.spatial_ref_sys: 
 pass "no custom SRID warning once Render has it"
 # pg_dump of the target's major, or the source's when the target is older.
 want_dump=$(( TARGET_PG_MAJOR > SOURCE_PG_MAJOR ? TARGET_PG_MAJOR : SOURCE_PG_MAJOR ))
-grep -q "INFO:    schema.sh will dump with pg_dump $want_dump\$" <<<"$out" || { echo "$out"; fail "expected pg_dump $want_dump"; }
+grep -q "INFO:    schema.sh and copy_data.sh will use pg_dump and pg_restore $want_dump\$" <<<"$out" || { echo "$out"; fail "expected pg_dump $want_dump"; }
 pass "picked pg_dump $want_dump"
 mig cat /var/lib/migrate/artifacts/preflight.json | jq -e '.status == "pass"' >/dev/null || fail "preflight.json status"
 if [ "$E2E_SUPERUSER" = yes ]; then
