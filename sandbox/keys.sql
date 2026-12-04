@@ -16,6 +16,11 @@
 -- each already exists. Identifiers come quoted (quote_ident), literals
 -- quoted (quote_literal), so keys.jq can put them in SQL as they are.
 --
+-- "insert_only" says whether that column was added insert-only (its comment
+-- says so): without the backfill, so rows from before it have none. For
+-- choosing insert-only, each table also has the inserts, updates and deletes
+-- Heroku has counted on it since "stats_reset" (null if never reset).
+--
 -- "added": every column pg-migrate added (found by its comment), with the
 -- indexes on exactly that column.
 --
@@ -23,6 +28,8 @@
 -- the backfill needs with.
 SELECT json_build_object(
   'database_bytes', pg_database_size(current_database()),
+  'stats_reset', (SELECT to_char(d.stats_reset AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC'
+                  FROM pg_stat_database d WHERE d.datname = current_database()),
   'tables', (
     SELECT coalesce(json_agg(row_to_json(x) ORDER BY x.sort), '[]')
     FROM (
@@ -50,8 +57,12 @@ SELECT json_build_object(
            AND tg.tgname NOT LIKE 'bucardo%'
            AND tg.tgtype & 1 = 1 AND tg.tgtype & 16 = 16
            AND coalesce(array_length(tg.tgattr::int2[], 1), 0) = 0) AS update_triggers,
+        st.n_tup_ins AS inserts,
+        st.n_tup_upd AS updates,
+        st.n_tup_del AS deletes,
         k.key,
         nm.marked,
+        nm.insert_only,
         quote_ident(nm.col) AS col,
         quote_literal(nm.col) AS col_lit,
         nm.seq_q AS seq,
@@ -61,6 +72,7 @@ SELECT json_build_object(
         nm.idx_state
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_stat_all_tables st ON st.relid = c.oid
       -- Bucardo's choice of key.
       LEFT JOIN LATERAL (
         SELECT json_build_object(
@@ -93,7 +105,10 @@ SELECT json_build_object(
            ORDER BY g LIMIT 1)) AS col,
           EXISTS (SELECT 1 FROM pg_attribute a
                   WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                    AND col_description(c.oid, a.attnum) LIKE :'marker' || '%') AS marked
+                    AND col_description(c.oid, a.attnum) LIKE :'marker' || '%') AS marked,
+          EXISTS (SELECT 1 FROM pg_attribute a
+                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                    AND col_description(c.oid, a.attnum) LIKE :'marker' || ', insert-only%') AS insert_only
       ) mc
       CROSS JOIN LATERAL (
         SELECT CASE WHEN octet_length(c.relname) + octet_length(mc.col) + 5 <= 63 THEN c.relname
@@ -103,7 +118,7 @@ SELECT json_build_object(
                END AS base
       ) b
       CROSS JOIN LATERAL (
-        SELECT mc.col, mc.marked,
+        SELECT mc.col, mc.marked, mc.insert_only,
                b.base || '_' || mc.col || '_seq' AS seq,
                b.base || '_' || mc.col || '_key' AS idx,
                quote_ident(n.nspname) || '.' || quote_ident(b.base || '_' || mc.col || '_seq') AS seq_q,
@@ -145,6 +160,7 @@ SELECT json_build_object(
     SELECT coalesce(json_agg(json_build_object(
              'table', quote_ident(n.nspname) || '.' || quote_ident(c.relname),
              'col', quote_ident(a.attname),
+             'insert_only', col_description(c.oid, a.attnum) LIKE :'marker' || ', insert-only%',
              'indexes', (SELECT coalesce(json_agg(quote_ident(n.nspname) || '.' || quote_ident(ic.relname)
                                                   ORDER BY ic.relname), '[]')
                          FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid

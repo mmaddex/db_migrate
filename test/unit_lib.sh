@@ -285,6 +285,88 @@ EOF
     "$(jq -r '[.report[] | "\(.level) \(.text)"] | join("\n")' <<<"$p13")"
   check "keys: Postgres 13 reason on the table" \
     "Heroku runs Postgres 13, and pg-migrate supports Postgres 14 and above" "$(jq -r '.tables[0].manual' <<<"$p13")"
+
+  # Insert-only (keys.sh insert-only): the key without the backfill, for a
+  # chosen table Heroku has counted no updates or deletes on.
+  keys_plan_io() { # keys_plan_io TABLE_JSON CHOSEN_JSON [NULLS_JSON] [STATS_RESET_JSON]
+    local nulls="${3:-}"
+    [ -n "$nulls" ] || nulls='{}'
+    jq -n --argjson src "{\"tables\": [$1], \"added\": [], \"database_bytes\": 2147483648, \"stats_reset\": ${4:-null}}" \
+      --argjson dst_added '[]' --argjson nulls "$nulls" --argjson src_major 16 --argjson min_major 14 \
+      --arg disk_warn_pct 5 --argjson insert_only "$2" -f "$ROOT/sandbox/keys.jq"
+  }
+  report_of() { jq -r '.report[] | "\(.level) \(.text)"'; }
+  quiet="$(jq -c '. + {inserts: 10000000, updates: 0, deletes: 0, update_triggers: ["audit_touch"]}' <<<"$big")"
+  pio="$(keys_plan_io "$quiet" '["public.audit_log"]')"
+  sql="$(jq -r .add_sql <<<"$pio")"
+  check "insert-only: mode" insert-only "$(jq -r '.tables[0].mode' <<<"$pio")"
+  grep -q 'pgm_fill\|VACUUM\|vacuum_cost_delay' <<<"$sql" && v=yes || v=no
+  check "insert-only: no backfill in the SQL" no "$v"
+  for want in "ALTER TABLE public.audit_log ADD COLUMN IF NOT EXISTS mig_id bigint;" \
+              "ALTER TABLE public.audit_log ALTER COLUMN mig_id SET DEFAULT nextval('public.audit_log_mig_id_seq'::regclass);" \
+              'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS audit_log_mig_id_key ON public.audit_log (mig_id);' \
+              '-- Tables marked insert-only get the column and the index without the backfill.'; do
+    grep -qxF -- "$want" <<<"$sql" && v=yes || v=no
+    check "insert-only SQL has: $want" yes "$v"
+  done
+  # keys.sql and copy_data.sh find the mode by this comment.
+  grep -qF "IS 'pg-migrate replication key, insert-only: " <<<"$sql" && v=yes || v=no
+  check "insert-only: the column's comment says so" yes "$v"
+  # 30 bytes x 10M rows for the unique index, nothing for a backfill
+  check "insert-only: disk for the index only" "286 MB" "$(jq -r .disk_needed <<<"$pio")"
+  report_of <<<"$pio" | grep -qxF "INFO public.audit_log: insert-only: its SQL adds the key without the backfill. Heroku has counted 10000000 insert(s) and no updates or deletes on it since its statistics began. Rows from before keep a NULL key: Copy data copies them as they are and reports any update or delete of one, which Bucardo can't replicate" \
+    && v=yes || v=no
+  check "insert-only: INFO line" yes "$v"
+  report_of <<<"$pio" | grep -q 'fires its UPDATE trigger' && v=yes || v=no
+  check "insert-only: no backfill, so no UPDATE trigger warning" no "$v"
+  check "not chosen: backfill" backfill "$(keys_plan_io "$quiet" '[]' | jq -r '.tables[0].mode')"
+
+  busy="$(jq -c '. + {inserts: 500, updates: 3, deletes: 0}' <<<"$big")"
+  pb="$(keys_plan_io "$busy" '["public.audit_log"]' '' '"2026-01-02 03:04 UTC"')"
+  check "insert-only with updates: backfill" backfill "$(jq -r '.tables[0].mode' <<<"$pb")"
+  check "insert-only with updates: the usual SQL" "$(jq -r .add_sql <<<"$p16")" "$(jq -r .add_sql <<<"$pb")"
+  report_of <<<"$pb" | grep -qxF "WARN public.audit_log: chosen insert-only, but Heroku has counted 3 update(s) and 0 delete(s) on it since its statistics were last reset, at 2026-01-02 03:04 UTC. Bucardo can't replicate an update or delete of a row without a key, so its SQL fills the key on every row like the others" \
+    && v=yes || v=no
+  check "insert-only with updates: WARN line" yes "$v"
+  check "insert-only without statistics: backfill" backfill "$(keys_plan_io "$big" '["public.audit_log"]' | jq -r '.tables[0].mode')"
+
+  # Once added insert-only, the NULLs on the old rows are expected.
+  key='{"index": "public.audit_log_mig_id_key", "valid": true, "columns": ["mig_id"], "nullable": true, "marked": true}'
+  done_io="$(jq -c --argjson k "$key" '. + {marked: true, insert_only: true, key: $k}' <<<"$quiet")"
+  pd="$(keys_plan_io "$done_io" '[]' '{"public.audit_log": "t"}')"
+  check "insert-only key added: nothing to add" "0 " "$(jq -r '"\(.tables | length) \(.add_sql)"' <<<"$pd")"
+  check "insert-only key added: keyed insert-only" true "$(jq -r '.keyed[0].insert_only' <<<"$pd")"
+  report_of <<<"$pd" | grep -qxF "INFO public.audit_log has no primary key; Bucardo will use the replication key pg-migrate added, public.audit_log_mig_id_key (mig_id), added insert-only: rows from before it have none, and Copy data reports any update or delete of one" \
+    && v=yes || v=no
+  check "insert-only key added: INFO line" yes "$v"
+  check "insert-only key added: no blocker" 0 "$(jq '[.report[] | select(.level == "BLOCKER")] | length' <<<"$pd")"
+  # The same NULLs under a key added with the backfill mean it didn't finish.
+  full="$(jq -c '.insert_only = false' <<<"$done_io")"
+  check "backfilled key with NULLs still needs it" "some rows have no mig_id yet" \
+    "$(keys_plan_io "$full" '[]' '{"public.audit_log": "t"}' | jq -r '.tables[0].reason')"
+  exit $fails
+) || fails=$((fails + $?))
+
+# acquire_lock: one step at a time, but copy_data.sh runs start_sync.sh
+# under its own lock (MIGRATE_LOCK_HELD), and only that one child.
+(
+  fails=0
+  export WORK_DIR="$T/lock" SECRETS_DIR="$T/secrets"
+  # shellcheck source=sandbox/env.sh
+  . "$ROOT/sandbox/env.sh"
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$STATE_DIR"
+    v="$(
+      acquire_lock
+      ( acquire_lock ) 2>/dev/null && echo free || echo held
+      MIGRATE_LOCK_HELD=1 bash -c '. "$1/sandbox/env.sh"; acquire_lock && echo "handed:${MIGRATE_LOCK_HELD:-unset}"
+        ( acquire_lock ) 2>/dev/null && echo free || echo held' _ "$ROOT" 2>/dev/null
+    )"
+    check "lock: held, handed to one child, not to its children" "held handed:unset held" "$(printf '%s\n' "$v" | paste -sd' ' -)"
+    check "lock: free once the step ends" got "$( ( acquire_lock && echo got ) 2>/dev/null || echo held)"
+  else
+    echo "  skip lock tests: no flock"
+  fi
   exit $fails
 ) || fails=$((fails + $?))
 

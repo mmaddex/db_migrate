@@ -220,7 +220,8 @@ async def test_full_flow(harness, database_url):
             await wait_for("preflight to pass after adding keys", passed, 120, interval=1)
 
             await run(c, "alpha", "schema")
-            await run(c, "alpha", "start_sync")
+            # pg_dump | pg_restore of every table, then the sync starts.
+            await run(c, "alpha", "copy_data")
             await phase(c, "alpha", "copied")
             await run(c, "alpha", "build_indexes")
             await phase(c, "alpha", "replicating")

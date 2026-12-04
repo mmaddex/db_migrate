@@ -117,8 +117,8 @@ done < <(jq -r '.[]' <<<"$invalid_indexes")
 # STATUS_EXACT_COUNT_MB of table data per database per run (smallest first),
 # so the app's status polling reads at most that much. Estimates go stale on
 # small tables, which change by too few rows for autovacuum to analyze them.
-# Reading a table's size or rows waits for an ACCESS EXCLUSIVE lock (Bucardo's
-# copy holds one from its TRUNCATE until it commits), so tables with one held
+# Reading a table's size or rows waits for an ACCESS EXCLUSIVE lock (TRUNCATE,
+# ALTER TABLE and LOCK take one), so tables with one held
 # or requested are estimated instead; a lock taken in between hits the lock
 # timeout, and then every table is estimated, which reads no table at all.
 #
@@ -126,10 +126,9 @@ done < <(jq -r '.[]' <<<"$invalid_indexes")
 # table has been vacuumed or analyzed since the server's statistics were last
 # reset (a crash resets them, and n_live_tup restarts from 0); before that,
 # reltuples, which only VACUUM, ANALYZE and CREATE INDEX update. Right after
-# Bucardo's initial copy, n_live_tup is double the real count (Bucardo's
-# ANALYZE runs before the copy's own counts are added). With autovacuum's
-# default settings, that sets off an ANALYZE within a minute or so on any table
-# above about 55 rows, which corrects it, and smaller tables are counted.
+# Copy data the estimates can lag until autovacuum analyzes the tables: with
+# its default settings, within a minute or so on any table above about 55
+# rows. Smaller tables are counted.
 estimate_sql="
     SELECT c.oid, c.relkind, quote_ident(n.nspname)||'.'||quote_ident(c.relname) AS name,
            (CASE WHEN s.last_vacuum IS NOT NULL OR s.last_autovacuum IS NOT NULL
@@ -190,7 +189,21 @@ if has_state cutover.done; then
 elif has_state cutover.started; then
   phase="cutting-over"; detail="cutover started at $(state_time cutover.started)"
 elif ! has_state sync.started; then
-  if has_state schema.done; then phase="schema-loaded"; detail="run start_sync.sh"; else detail="run preflight.sh, then schema.sh"; fi
+  # Copy data: Bucardo isn't running until the data is copied. Before the
+  # sync starts, any COPY on Render is Copy data's.
+  copied_n="$(grep -c . "$COPY_COPIED" 2>/dev/null || true)" copy_total="$(cat "$COPY_TOTAL" 2>/dev/null || true)"
+  copy_rc_file="$(cat "$JOB_DIR/copy_data.rc" 2>/dev/null || true)"
+  if running_job copy_data || [ "$copy_progress" != '[]' ]; then
+    phase="copying"; detail="copy_data.sh: ${copied_n:-0} of ${copy_total:-?} table(s) copied"
+  elif has_state copy.done; then
+    phase="copying"; detail="data copied at $(state_time copy.done), but the sync didn't start; run copy_data.sh again (it skips the copy)"
+  elif has_state schema.done && [ -n "$copy_rc_file" ] && [ "$copy_rc_file" != 0 ]; then
+    phase="schema-loaded"; detail="the last copy failed after ${copied_n:-0} of ${copy_total:-?} table(s); run copy_data.sh again (it empties Render's tables and copies them all)"
+  elif has_state schema.done; then
+    phase="schema-loaded"; detail="run copy_data.sh"
+  else
+    detail="run preflight.sh, then schema.sh"
+  fi
 elif [ $src_up = 0 ] || [ $dst_up = 0 ]; then
   phase="unknown"; detail="a database is unreachable"
 else
@@ -209,7 +222,7 @@ else
   elif [ $indexing = true ]; then
     phase="indexing"; detail="build_indexes.sh in progress"
   else
-    phase="copied"; detail="initial copy finished; run build_indexes.sh"
+    phase="copied"; detail="data copied at $(state_time copy.done) and Bucardo replicating; run build_indexes.sh"
   fi
 fi
 
@@ -222,7 +235,9 @@ if [ "$last_run" != null ] && jq -e '.lastbad == true or ((.status // "") | star
     ERRORS+=("last Bucardo run failed: $(jq -r '.status // ""' <<<"$last_run" | redact | cut -c1-300)")
   ;; esac
 fi
-case "$phase" in
+# Bucardo and the watchdog run from the moment Copy data starts the sync, not
+# while it copies.
+if has_state sync.started; then case "$phase" in
   copying|copied|indexing|replicating)
     [ "$bucardo" = true ] || { healthy=false; ERRORS+=("Bucardo is not running"); }
     if [ "$sync_missing" = true ]; then
@@ -232,7 +247,17 @@ case "$phase" in
     [ "$pg_local" = true ] || { healthy=false; ERRORS+=("local control Postgres is not running"); }
     [ "$watchdog" = true ] || { healthy=false; ERRORS+=("watchdog is not running; rerun start_sync.sh"); }
     ;;
-esac
+esac; fi
+
+# Rows without a replication key (insert-only tables) that Heroku changed
+# after the copy: Bucardo can't replicate those, so Render is wrong until the
+# data is copied again. Not checked once cutover started: it refuses first.
+if [ $src_up = 1 ] && has_state copy.done && ! has_state cutover.started && ! has_state cutover.done; then
+  if old_rows="$(old_row_changes 2>/dev/null)" && [ -n "$old_rows" ]; then
+    healthy=false
+    ERRORS+=("$(old_row_changes_text "$old_rows")")
+  fi
+fi
 
 # ------------------------------------------------------------------- jobs
 jobs_json='[]'
@@ -248,7 +273,7 @@ for f in "$JOB_DIR"/*.cmd; do
 done
 
 markers='{}'
-for m in keys.added schema.done sync.started indexes.running indexes.done cutover.started cutover.done cleanup_source.done keys.dropped \
+for m in keys.added schema.done copy.done sync.started indexes.running indexes.done cutover.started cutover.done cleanup_source.done keys.dropped \
          render.superuser render.superuser_removed bucardo.stopped_intentionally; do
   if has_state "$m"; then
     markers="$(jq -c --arg k "$m" --arg v "$(state_time "$m")" '. + {($k): $v}' <<<"$markers")"

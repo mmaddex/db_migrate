@@ -464,15 +464,20 @@ pick_client_major() {
   printf '%s\n' "$best"
 }
 
-# The pg_dump of one client major.
+# The pg_dump and pg_restore of one client major.
 client_pg_dump() {
   local bin="/usr/lib/postgresql/$1/bin/pg_dump"
   [ -x "$bin" ] || return 1
   printf '%s\n' "$bin"
 }
+client_pg_restore() {
+  local bin="/usr/lib/postgresql/$1/bin/pg_restore"
+  [ -x "$bin" ] || return 1
+  printf '%s\n' "$bin"
+}
 
 # Picks the client tools for this migration's two servers. Sets
-# PG_CLIENT_MAJOR and PG_DUMP.
+# PG_CLIENT_MAJOR, PG_DUMP and PG_RESTORE.
 use_client_tools() {
   local src dst
   src="$(server_major psql_src)" || die "cannot read the source's server version"
@@ -481,7 +486,8 @@ use_client_tools() {
   PG_CLIENT_MAJOR="$(pick_client_major "$src" "$dst" $PG_CLIENT_MAJORS)" \
     || die "no client tools in this image can dump Postgres $src (it has $PG_CLIENT_MAJORS); rebuild it with $src in PG_CLIENT_MAJORS"
   PG_DUMP="$(client_pg_dump "$PG_CLIENT_MAJOR")" || die "pg_dump $PG_CLIENT_MAJOR is not installed in this image"
-  export PG_CLIENT_MAJOR PG_DUMP
+  PG_RESTORE="$(client_pg_restore "$PG_CLIENT_MAJOR")" || die "pg_restore $PG_CLIENT_MAJOR is not installed in this image"
+  export PG_CLIENT_MAJOR PG_DUMP PG_RESTORE
 }
 
 # --------------------------------------------------------------- privileges --
@@ -518,7 +524,16 @@ ensure_dirs() {
 
 # One mutating script at a time. Read-only scripts (status, preflight) and
 # the watchdog do not take the lock. No-op where flock is missing.
+#
+# A script that holds the lock runs another one under it by setting
+# MIGRATE_LOCK_HELD=1 for that command (Copy data runs start_sync.sh): the
+# child inherits fd 9, so the lock stays held. The variable is cleared here
+# so the child's own children (Bucardo, the watchdog) don't inherit it.
 acquire_lock() {
+  if [ -n "${MIGRATE_LOCK_HELD:-}" ]; then
+    unset MIGRATE_LOCK_HELD
+    return 0
+  fi
   command -v flock >/dev/null 2>&1 || return 0
   exec 9>"$STATE_DIR/migrate.lock"
   if ! flock -n 9; then
@@ -709,14 +724,6 @@ ctl_sync_row() {
   psql_ctl -c "SELECT onetimecopy, status FROM bucardo.sync WHERE name = '$(printf '%s' "$SYNC_NAME" | sed "s/'/''/g")'" 2>/dev/null || true
 }
 
-# Number of COPY commands currently running on the target for our role.
-target_copies_running() {
-  psql_dst -c "
-    SELECT count(*) FROM pg_stat_activity
-    WHERE usename = current_user AND pid <> pg_backend_pid()
-      AND state <> 'idle' AND query ILIKE 'COPY %'" 2>/dev/null || echo 0
-}
-
 # Whether each table in $SCHEMAS has any rows, one line per table: its
 # quoted name, a tab, then t (rows), f (empty) or locked. One query per
 # database. Reading a table waits for an ACCESS EXCLUSIVE lock (TRUNCATE,
@@ -736,19 +743,46 @@ tables_with_rows() {
     ORDER BY 1" </dev/null
 }
 
-# The initial copy is done when: the sync exists and Bucardo has turned
-# onetimecopy off in the control database, no COPY is running on the target,
-# and every source table that has rows has at least one row on the target.
-# Returns 0 when it's done, 1 when it isn't, and 2 when it can't tell because
-# a table is locked or a check timed out. Prints a one-line reason unless 0.
+# Updates and deletes on Heroku, since the copy's snapshot, of rows without a
+# replication key: the rows of an insert-only table (keys.sh) from before its
+# key. Bucardo can't replicate those, so Render still has the rows as they
+# were. copy_data.sh puts a trigger on Heroku that logs them, and keeps the
+# snapshot's transaction list in $STATE_DIR/copy.snapshot; a logged change
+# whose transaction is visible in that snapshot is in the copy. Prints
+# "table<TAB>operation<TAB>count<TAB>first at", one line per table and
+# operation, nothing if there are none (or no insert-only tables). Returns 1
+# if Heroku can't be asked.
+old_row_changes() {
+  local snap exists
+  has_state copy.done || return 0
+  snap="$(cat "$STATE_DIR/copy.snapshot" 2>/dev/null || true)"
+  case "$snap" in ''|*[!0-9:,]*) return 0 ;; esac
+  exists="$(psql_src -c "SELECT to_regclass('bucardo.pgmigrate_old_row_changes') IS NOT NULL" </dev/null)" || return 1
+  [ "$exists" = t ] || return 0
+  psql_src -c "SET statement_timeout = '30s'" -c "
+    SELECT table_name, op, count(*),
+           to_char(min(at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') || ' UTC'
+    FROM bucardo.pgmigrate_old_row_changes
+    WHERE NOT pg_visible_in_snapshot(xid, '$snap'::pg_snapshot)
+    GROUP BY 1, 2 ORDER BY 1, 2" </dev/null
+}
+
+# What old_row_changes found, and what to do about it, as one line.
+old_row_changes_text() { # old_row_changes_text "<old_row_changes output>"
+  local n detail
+  n="$(printf '%s\n' "$1" | awk -F'\t' 'NF >= 4 {s += $3} END {print s + 0}')"
+  detail="$(printf '%s\n' "$1" | awk -F'\t' 'NF >= 4 {printf "%s%s: %s %s since %s", sep, $1, $3, $2, $4; sep = "; "}')"
+  printf '%s' "Heroku changed $n row(s) that have no replication key after the copy ($detail). These tables are insert-only (Replication keys), and Bucardo can't replicate an update or delete of a row without a key, so Render still has those rows as they were. Find what updates or deletes them (a cleanup or retention job?) and stop it until cutover, then run Reset Render target and Copy data to copy every table again"
+}
+
+# The initial copy is done when: Copy data (copy_data.sh) has copied every
+# table and started the sync, and every source table that has rows has at
+# least one row on the target. Returns 0 when it's done, 1 when it isn't, and
+# 2 when it can't tell because a table is locked or a check timed out. Prints
+# a one-line reason unless 0.
 copy_done() {
-  has_state sync.started || { echo "sync not started"; return 1; }
-  local row otc
-  row="$(ctl_sync_row)"
-  [ -n "$row" ] || { echo "sync $SYNC_NAME not found in Bucardo's control database"; return 1; }
-  otc="${row%%	*}"
-  [ "$otc" = 0 ] || { echo "Bucardo onetimecopy still $otc"; return 1; }
-  [ "$(target_copies_running)" = 0 ] || { echo "COPY still running on target"; return 1; }
+  has_state copy.done || { echo "data not copied yet"; return 1; }
+  has_state sync.started || { echo "data copied at $(state_time copy.done), but the sync hasn't started"; return 1; }
   local src dst verdict missing locked
   if ! src="$(tables_with_rows psql_src 2>&1)"; then
     echo "could not check Heroku's tables: $(printf '%s\n' "$src" | grep -m1 'ERROR' | redact)"; return 2

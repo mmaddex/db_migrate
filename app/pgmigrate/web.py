@@ -19,7 +19,7 @@ from starlette.staticfiles import StaticFiles
 from .auth import AuthError, Authenticator
 from .config import PLANS, Config, allowable_host
 from .render_ops import OpsError, RenderOps, SdkOps
-from .runbook import ACTIONS, BY_NAME, Engine
+from .runbook import ACTIONS, BY_NAME, SYNC_ACTIONS, Engine
 from .store import Busy, Store, jsonable
 from .vault import SecretBox, new_superuser_secret, summarize
 from .worker import Worker
@@ -194,7 +194,7 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
         out = []
         for m in await store.list_migrations():
             v = migration_view(m, active=await store.active_job(m["id"]))
-            v["sync_started"] = await store.has_job(m["id"], "start_sync")
+            v["sync_started"] = await store.has_job(m["id"], *SYNC_ACTIONS)
             out.append(v)
         return JSONResponse(out)
 
@@ -230,7 +230,7 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
             return err(404, "no such migration")
         v = migration_view(m, jobs=await store.list_jobs(m["id"]), active=await store.active_job(m["id"]),
                            artifacts=await store.list_artifacts(m["id"]))
-        v["sync_started"] = await store.has_job(m["id"], "start_sync")
+        v["sync_started"] = await store.has_job(m["id"], *SYNC_ACTIONS)
         return JSONResponse(v)
 
     async def update_migration(request: Request) -> JSONResponse:
@@ -316,15 +316,27 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
             if not isinstance(b.get("expect"), str) or b["expect"] not in shas:
                 return err(409, "the latest preflight doesn't offer this SQL: review its warnings again, then retry")
             data = {"args": ["--expect", b["expect"]]}
-        if a.name == "create_sandbox" and m.get("torn_down_at") and await store.has_job(m["id"], "start_sync"):
+        if a.name == "keys_insert_only":
+            # The tables to add a key to without the backfill, from those the
+            # plan says keys.sh can add one to; none clears the choice.
+            tables = b.get("tables")
+            if not isinstance(tables, list) or not all(isinstance(t, str) for t in tables):
+                return err(400, "tables must be a list of table names")
+            plan = m.get("keys_plan") or {}
+            known = {t.get("table") for t in plan.get("tables") or [] if isinstance(t, dict) and not t.get("manual")}
+            unknown = sorted(set(tables) - known)
+            if unknown:
+                return err(409, f"no replication key to add to {', '.join(unknown)}: run preflight to check again")
+            data = {"args": sorted(set(tables))}
+        if a.name == "create_sandbox" and m.get("torn_down_at") and await store.has_job(m["id"], *SYNC_ACTIONS):
             # Torn down after a sync means after cutover and Clean up Heroku: the
             # app may be live on Render, and a new sandbox's steps could copy over it.
             return err(409, "this migration is finished: its sync ran and its sandbox was torn down. "
                             "Create a new migration to migrate again.")
         if a.name == "teardown" and b.get("force"):
             # Skipping the Heroku cleanup check is safe only if Bucardo never
-            # touched Heroku, which only Start sync does.
-            if await store.has_job(m["id"], "start_sync"):
+            # touched Heroku, which only Copy data and Start sync do.
+            if await store.has_job(m["id"], *SYNC_ACTIONS):
                 return err(409, "a sync was started on this migration, so Bucardo may have objects on Heroku: "
                                 "run Clean up Heroku before tearing down")
             data = {"force": True}

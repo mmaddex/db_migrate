@@ -180,7 +180,7 @@ async def test_busy_confirm_cancel(database_url):
         assert (await c.post("/api/migrations/acme/actions/cutover", json={"confirm": "nope"})).status_code == 400
         assert (await c.post("/api/migrations/acme/actions/build_image", json={})).status_code == 404
         job = (await c.post("/api/migrations/acme/actions/schema", json={})).json()
-        r = await c.post("/api/migrations/acme/actions/start_sync", json={})
+        r = await c.post("/api/migrations/acme/actions/copy_data", json={})
         assert r.status_code == 409 and "Load schema" in r.json()["error"]
         # Read-only steps may run alongside.
         assert (await c.post("/api/migrations/acme/actions/diagnose", json={})).status_code == 202
@@ -530,7 +530,7 @@ async def _torn_down(c):
 async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
     """A sandbox that never started a sync can be torn down without the Heroku
     cleanup check (which needs a working database connection): Bucardo puts
-    nothing on Heroku before Start sync."""
+    nothing on Heroku before Copy data."""
     ops = FakeOps()
     ops.exec_handler = lambda sid, cmd: ExecResult(1, "", "cannot connect to Heroku") \
         if "cleanup_source.sh" in cmd else ExecResult(0, "", "")
@@ -542,8 +542,9 @@ async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
         await store.update_migration("acme", sandbox_id=sb["id"])
         assert (await c.get("/api/migrations/acme")).json()["sync_started"] is False
 
-        # A sync was started once: no forced teardown, from the API or the runbook.
-        job = await store.create_job(migration_id="acme", action="start_sync", label="Start sync", read_only=False)
+        # A copy was started once (it puts Bucardo's triggers on Heroku first):
+        # no forced teardown, from the API or the runbook.
+        job = await store.create_job(migration_id="acme", action="copy_data", label="Copy data", read_only=False)
         await store.finish_job(job["id"], "failed", 1)
         assert (await c.get("/api/migrations/acme")).json()["sync_started"] is True
         r = await c.post("/api/migrations/acme/actions/teardown", json={"confirm": "acme", "force": True})
@@ -556,7 +557,7 @@ async def test_forced_teardown_only_when_no_sync_was_ever_started(database_url):
         assert ops.sandboxes[sb["id"]]["status"] == "running"
 
         # Never synced: forced teardown skips the check and terminates.
-        await store._exec("DELETE FROM jobs WHERE migration_id = 'acme' AND action = 'start_sync'")
+        await store._exec("DELETE FROM jobs WHERE migration_id = 'acme' AND action = 'copy_data'")
         r = await c.post("/api/migrations/acme/actions/teardown", json={"confirm": "acme", "force": True})
         assert r.status_code == 202
         await wait_for("teardown", lambda: _torn_down(c))
@@ -745,10 +746,10 @@ async def test_sandbox_stays_awake_while_bucardo_replicates(database_url):
         await create(c)
         sid = await _new_sandbox(app, ops)
 
-        # Start sync ran, but no status check saw its markers yet: the job
-        # history alone keeps the sandbox awake.
+        # Copy data ran and started the sync, but no status check saw its
+        # markers yet: the job history alone keeps the sandbox awake.
         markers["sync.started"] = "2026-01-01T00:00:00Z"
-        job = await store.create_job(migration_id="acme", action="start_sync", label="Start sync", read_only=False)
+        job = await store.create_job(migration_id="acme", action="copy_data", label="Copy data", read_only=False)
         await store.finish_job(job["id"], "succeeded", 0)
         ops.suspend(sid)  # e.g. the web app was down for longer than the idle timeout
         await wait_for("the sandbox to be woken", lambda: _is(c, "running"))
@@ -1011,6 +1012,57 @@ async def test_a_failed_run_it_for_me_queues_no_preflight(database_url):
 async def _n_migration_jobs(c, action, n):
     jobs = (await c.get("/api/migrations/acme")).json()["jobs"]
     return len([j for j in jobs if j["action"] == action and j["state"] not in ("queued", "running")]) >= n
+
+
+async def test_insert_only_choice_runs_keys_sh_with_tables_the_plan_lists(database_url):
+    """Choose insert-only tables runs keys.sh insert-only with the tables
+    ticked, each one a table the plan can add a key to, then reads the plan
+    again (its SQL, and so its hash, changed). No tables clears the choice."""
+    page_views = {"table": "public.page_views", "reason": "no primary key or unique index", "manual": None,
+                  "owner_ok": True, "col": "mig_id", "mode": "backfill", "chosen": False}
+    parts = {"table": "public.parts", "reason": "no primary key or unique index",
+             "manual": "it is partitioned: give the parent a primary key or unique index that includes the partition key"}
+    before = {"tables": [page_views, parts], "added": [], "add_sql": ADD_SQL, "add_sha": ADD_SHA,
+              "drop_sql": "", "drop_sha": "", "insert_only_chosen": []}
+    after = dict(before, tables=[dict(page_views, mode="insert-only", chosen=True), parts],
+                 add_sha="c" * 64, insert_only_chosen=["public.page_views"])
+    ops = FakeOps()
+    ops.exec_handler = keys_handler([before, after], {
+        "preflight.sh": ("BLOCKER: tables without a primary key (Bucardo cannot replicate them): public.page_views\n"
+                         "RESULT: fail (1 blocker(s), 0 warning(s))\n", 1),
+        "keys.sh": ("INFO: public.page_views: insert-only: its SQL adds the key without the backfill.\n", 0)})
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        await _new_sandbox(app, ops, idle=0)
+        await c.post("/api/migrations/acme/actions/preflight", json={})
+        await wait_job(c, "acme", "preflight")
+
+        for bad in ("public.page_views", [1], None):
+            r = await c.post("/api/migrations/acme/actions/keys_insert_only", json={"tables": bad})
+            assert r.status_code == 400, bad
+        # Only tables keys.sh adds a key to: not one that needs a key by hand, nor an unknown one.
+        for bad in (["public.parts"], ["public.page_views", "public.nope"]):
+            r = await c.post("/api/migrations/acme/actions/keys_insert_only", json={"tables": bad})
+            assert r.status_code == 409 and "run preflight" in r.json()["error"], bad
+        assert not [x for x in ops.calls if x[0] == "exec" and "job.sh start keys.sh" in x[2]]
+
+        r = await c.post("/api/migrations/acme/actions/keys_insert_only", json={"tables": ["public.page_views"]})
+        assert r.status_code == 202
+        job = await wait_job(c, "acme", "keys_insert_only")
+        assert job["state"] == "succeeded"
+        v = (await c.get("/api/migrations/acme")).json()
+        assert v["keys_plan"]["add_sha"] == "c" * 64
+        assert v["keys_plan"]["insert_only_chosen"] == ["public.page_views"]
+        # The SQL the page showed before is no longer the SQL to run.
+        r = await c.post("/api/migrations/acme/actions/add_keys", json={"confirm": "acme", "expect": ADD_SHA})
+        assert r.status_code == 409 and "changed" in r.json()["error"]
+
+        r = await c.post("/api/migrations/acme/actions/keys_insert_only", json={"tables": []})
+        assert r.status_code == 202
+        await wait_for("the second choice", lambda: _n_migration_jobs(c, "keys_insert_only", 2))
+        starts = [x[2] for x in ops.calls if x[0] == "exec" and "job.sh start keys.sh" in x[2]]
+        assert starts == ["/opt/migrate/job.sh start keys.sh insert-only public.page_views",
+                          "/opt/migrate/job.sh start keys.sh insert-only"]
 
 
 async def test_keys_plan_with_a_bad_hash_cant_be_run(database_url):

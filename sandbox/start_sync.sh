@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
-# Configure Bucardo (one relgroup, one sync with onetimecopy=1), start it,
+# Configure Bucardo (one relgroup, one sync with onetimecopy=0), start it,
 # and launch the watchdog. Idempotent: rerun it to heal a sandbox where the
 # local Postgres, Bucardo or the watchdog has stopped.
+#
+#   start_sync.sh                    configure if needed, then start
+#   start_sync.sh --configure-only   configure and put the triggers on Heroku;
+#                                    don't start Bucardo
+#
+# Bucardo never copies the data: copy_data.sh does, with pg_dump and
+# pg_restore. It runs --configure-only first, so Heroku records every change
+# in Bucardo's delta tables before its snapshot, then copies, then runs this
+# script to start Bucardo, which replays those changes. So starting Bucardo
+# requires the copy to have finished (copy.done).
 set -euo pipefail
 # shellcheck source=sandbox/env.sh
 . "$(dirname "$0")/env.sh"
@@ -10,9 +20,20 @@ ensure_dirs
 acquire_lock
 require_env HEROKU_DATABASE_URL RENDER_DATABASE_URL
 
+CONFIGURE_ONLY=0
+for a in "$@"; do
+  case "$a" in
+    --configure-only) CONFIGURE_ONLY=1 ;;
+    *) die "unknown option $a" ;;
+  esac
+done
+
 has_state schema.done || die "schema.sh has not completed; load the schema first"
 if has_state cutover.done; then
   die "cutover already completed at $(state_time cutover.done); refusing to restart replication"
+fi
+if [ $CONFIGURE_ONLY = 0 ] && ! has_state copy.done; then
+  die "the data hasn't been copied: run copy_data.sh, which starts the sync once it has copied every table"
 fi
 write_service_file
 
@@ -110,8 +131,8 @@ else
     ctl "INSERT INTO bucardo.herd (name, about) VALUES ($(q "$STAGE"), 'pg-migrate: one table at a time, for validation')
          ON CONFLICT (name) DO NOTHING; $(stage_sql "${goats%%$'\t'*}")" \
       || die "could not create relgroup $STAGE"
-    log "adding sync $SYNC_NAME (heroku:source -> render:target, onetimecopy=1)"
-    bucardo_cli add sync "$SYNC_NAME" relgroup="$STAGE" dbs=heroku:source,render:target onetimecopy=1 2>&1 | redact >&2 \
+    log "adding sync $SYNC_NAME (heroku:source -> render:target, onetimecopy=0: copy_data.sh copies the data)"
+    bucardo_cli add sync "$SYNC_NAME" relgroup="$STAGE" dbs=heroku:source,render:target onetimecopy=0 2>&1 | redact >&2 \
       || die "bucardo add sync failed"
   fi
   # The tables that already have the sync's triggers, from the run above or
@@ -175,6 +196,25 @@ $(psql_src -c "
   GROUP BY 1 ORDER BY 1")
 EOF
 
+# -------------------------------------------------------------- onetimecopy
+# Bucardo must never copy the data itself. A copy that restarts (Bucardo or
+# a database restarting mid-copy) empties each table on Render with DELETE
+# before copying it again, and the deleted rows' space stays in the table:
+# a load test ended with tables two to three times their size. The sync is
+# added with onetimecopy=0; this also covers one configured by an older
+# version of these scripts.
+otc="$(ctl_count "SELECT onetimecopy FROM bucardo.sync WHERE name = $(q "$SYNC_NAME")")"
+if [ "$otc" != 0 ]; then
+  log "setting onetimecopy=0 on sync $SYNC_NAME (it was $otc): copy_data.sh copies the data, not Bucardo"
+  ctl "UPDATE bucardo.sync SET onetimecopy = 0 WHERE name = $(q "$SYNC_NAME");" \
+    || die "could not turn off onetimecopy for sync $SYNC_NAME"
+fi
+
+if [ $CONFIGURE_ONLY = 1 ]; then
+  log "Bucardo is configured, and Heroku records every change in its delta tables until Bucardo starts"
+  exit 0
+fi
+
 # -------------------------------------------------------------------- start
 clear_state bucardo.stopped_intentionally
 # Running without the sync (see bucardo_sync_missing in lib.sh): only a
@@ -196,8 +236,9 @@ has_state sync.started || mark_state sync.started
 start_watchdog
 log "watchdog running (pid $(watchdog_pid))"
 
-# Bucardo validates the sync before running it: on the first start it also
-# adds its triggers to every table, which takes a while on a large schema.
+# Bucardo validates the sync before running it, which takes a while on a
+# large schema. Its first run replays every change Heroku recorded since
+# copy_data.sh put the triggers on.
 why="$(wait_for_sync "$SYNC_START_TIMEOUT")" || die "$why"
 log "Bucardo is running sync $SYNC_NAME (controller pid $(bucardo_ctl_pid))"
-say "sync $SYNC_NAME started; poll status.sh until the phase is 'copied', then run build_indexes.sh"
+say "sync $SYNC_NAME started: Bucardo replays the changes Heroku recorded since the copy began, then keeps replicating. Run build_indexes.sh next"

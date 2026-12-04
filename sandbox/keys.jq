@@ -5,7 +5,16 @@
 #   jq -n --argjson src <keys.sql on Heroku> --argjson dst_added <.added on Render>
 #         --argjson nulls <{table: "t"|"f"|"timeout"|"error"}>
 #         --argjson src_major <Heroku's major> --argjson min_major <PG_MIN_MAJOR>
-#         --arg disk_warn_pct <KEYS_DISK_WARN_PERCENT> -f keys.jq
+#         --arg disk_warn_pct <KEYS_DISK_WARN_PERCENT>
+#         [--argjson insert_only <["schema.table", ...] chosen insert-only>] -f keys.jq
+#
+# Insert-only: a table chosen insert-only (keys.sh insert-only) gets its key
+# without the backfill, if Heroku has counted no updates and no deletes on
+# it. Its existing rows keep a NULL key: Copy data copies them with pg_dump,
+# which needs no key, and new rows get one from the default. Bucardo can't
+# replicate an update or delete of a row without a key, so Copy data watches
+# for one (see copy_data.sh). A chosen table with updates or deletes gets the
+# backfill, with a warning.
 #
 # Identifiers and literals in the input are already quoted by Postgres.
 # Nothing volatile (row counts, sizes) goes into the SQL text: keys.sh
@@ -21,10 +30,15 @@ def cols: "(" + (.columns | join(", ")) + ")";
 # after VACUUM; and about 30 bytes a row for the new unique index. WAL comes
 # on top. Measured: a 361 MB table with a 20 MB index and 3M rows took 183 MB;
 # this says 220 MB.
+# Insert-only: only the unique index, which has an entry for every row, NULL
+# or not.
 def disk_needed:
-  ([.heap_bytes, ([.heap_bytes / 10, 10000 * 8192] | max)] | min)
-  + .heap_bytes / 10 + .index_bytes + .rows * 30
-  | floor;
+  if .mode == "insert-only" then .rows * 30 | floor
+  else
+    ([.heap_bytes, ([.heap_bytes / 10, 10000 * 8192] | max)] | min)
+    + .heap_bytes / 10 + .index_bytes + .rows * 30
+    | floor
+  end;
 
 def pretty:
   if . >= 1073741824 then "\(. / 1073741824 * 10 | round / 10) GB"
@@ -40,7 +54,8 @@ def need($nulls):
     elif ($k.valid | not) then
       (if $k.marked then "the unique index on its replication key, \($k.index), is invalid (a CREATE INDEX CONCURRENTLY failed)"
        else "Bucardo would use its unique index \($k.index), which is invalid" end)
-    elif $k.nullable and $nulls[.table] == "t" then
+    # A key added insert-only has NULLs on the rows from before it, by design.
+    elif $k.nullable and $nulls[.table] == "t" and (($k.marked and .insert_only) | not) then
       (if $k.marked then "some rows have no \(.col) yet"
        else "Bucardo would use its unique index \($k.index), but some rows have NULL in \($k | cols)" end)
     else null end;
@@ -123,6 +138,36 @@ def procedures:
     "$pgm$;" ]
   | join("\n");
 
+# How a table that needs a key gets it: "insert-only" if it was set up that
+# way already, or it's chosen and Heroku has counted no updates and no
+# deletes on it; else "backfill".
+def eligible: .updates != null and .deletes != null and .updates == 0 and .deletes == 0;
+def mode:
+  if .insert_only then "insert-only"
+  elif .chosen and eligible then "insert-only"
+  else "backfill" end;
+
+# The column, its default and its unique index, without the backfill.
+def add_insert_only($i; $n):
+  . as $t
+  | [ "-- \($i)/\($n) \($t.table): \($t.reason). Insert-only: no backfill.",
+      "SET lock_timeout = '5s';",
+      "CREATE SEQUENCE IF NOT EXISTS \($t.seq);",
+      "ALTER TABLE \($t.table) ADD COLUMN IF NOT EXISTS \($t.col) bigint;",
+      "ALTER TABLE \($t.table) ALTER COLUMN \($t.col) SET DEFAULT nextval(\($t.seq_lit)::regclass);",
+      "ALTER SEQUENCE \($t.seq) OWNED BY \($t.table).\($t.col);",
+      "COMMENT ON COLUMN \($t.table).\($t.col) IS 'pg-migrate replication key, insert-only: new rows get one, rows from before it keep NULL. Lets Bucardo replicate this table. Safe to drop once the migration is done.';",
+      "RESET lock_timeout;",
+      "-- Rows from before this keep NULL in \($t.col): Copy data copies them as they",
+      "-- are, and new rows get a key from the default. Copy data reports any update",
+      "-- or delete of a row without a key, which Bucardo can't replicate." ]
+    + (if $t.idx_state == "invalid" then
+         ["-- An earlier CREATE INDEX CONCURRENTLY failed and left this index invalid.",
+          "DROP INDEX CONCURRENTLY IF EXISTS \($t.idx_q);"]
+       else [] end)
+    + [ "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \($t.idx) ON \($t.table) (\($t.col));" ]
+  | join("\n");
+
 def add_one($i; $n):
   . as $t
   | [ "-- \($i)/\($n) \($t.table): \($t.reason)",
@@ -168,10 +213,15 @@ def drop_one:
 # need TID range scans (Postgres 14), and pg-migrate supports 14 and above.
 ($src_major < $min_major) as $too_old
 | "Heroku runs Postgres \($src_major), and pg-migrate supports Postgres \($min_major) and above" as $too_old_text
-| ($src.tables | map(. + {reason: need($nulls)}
+| ($ARGS.named.insert_only // []) as $chosen
+| (if $src.stats_reset then "since its statistics were last reset, at \($src.stats_reset)"
+   else "since its statistics began" end) as $since
+| ($src.tables | map(.table as $t | . + {reason: need($nulls), chosen: any($chosen[]; . == $t),
+                                          insert_only: (.insert_only // false)}
                      | if $too_old and .reason != null and .manual == null then .manual = $too_old_text else . end)) as $tables
-| [ $tables[] | select(.reason != null) ] as $needs
+| [ $tables[] | select(.reason != null) | . + {mode: mode} ] as $needs
 | [ $needs[] | select(.manual == null) | . + {disk_needed: disk_needed} ] as $auto
+| [ $auto[] | select(.mode == "backfill") ] as $backfill
 | [ $needs[] | select(.manual != null) ] as $manual
 | [ $tables[] | select(.reason == null and .key != null) ] as $keyed
 | ([ $src.added[], $dst_added[] ]
@@ -187,12 +237,15 @@ def drop_one:
 | {
     tables: [ $needs[] | {table, reason, manual, owner_ok, rows, size, update_triggers,
                           col, sequence: .seq, index: .idx_q,
-                          disk_needed: (if .manual == null then (disk_needed | pretty) else null end)} ],
+                          disk_needed: (if .manual == null then (disk_needed | pretty) else null end),
+                          mode, chosen, inserts, updates, deletes, insert_only_ok: eligible} ],
+    insert_only_chosen: $chosen,
+    stats_since: $since,
     disk_needed: (if $disk_needed == null then null else $disk_needed | pretty end),
     disk_warn: $disk_warn,
     database_size: (if $db_bytes == null then null else $db_bytes | pretty end),
     keyed: [ $keyed[] | {table, index: .key.index, columns: .key.columns, nullable: .key.nullable,
-                         added: .key.marked, nulls: $nulls[.table]} ],
+                         added: .key.marked, insert_only: (.key.marked and .insert_only), nulls: $nulls[.table]} ],
     added: $added,
     add_sql: (if $auto == [] then "" else
       ([ "-- pg-migrate: add a replication key to each table Bucardo can't replicate yet:",
@@ -200,12 +253,16 @@ def drop_one:
          "-- locking the table. Run it on Heroku with psql (heroku pg:psql -a <app>):",
          "-- it uses psql's \\gexec, and the backfill and CREATE INDEX CONCURRENTLY",
          "-- commit as they go, so it can't run inside a transaction. Safe to run again.",
-         "-- Then run preflight again.",
-         "SET statement_timeout = 0;",
-         "-- Pace this session's VACUUM and ANALYZE like autovacuum's, not flat out.",
-         "SET vacuum_cost_delay = '2ms';" ] | join("\n"))
-      + "\n\n" + procedures + "\n\n"
-      + ([ $auto | length as $n | to_entries[] | (.key + 1) as $i | .value | add_one($i; $n) ] | join("\n\n"))
+         "-- Then run preflight again."]
+       + (if $backfill == $auto then [] else
+           [ "-- Tables marked insert-only get the column and the index without the backfill." ] end)
+       + [ "SET statement_timeout = 0;" ]
+       + (if $backfill == [] then [] else
+           [ "-- Pace this session's VACUUM and ANALYZE like autovacuum's, not flat out.",
+             "SET vacuum_cost_delay = '2ms';" ] end) | join("\n"))
+      + "\n\n" + (if $backfill == [] then "" else procedures + "\n\n" end)
+      + ([ $auto | length as $n | to_entries[] | (.key + 1) as $i | .value
+           | if .mode == "insert-only" then add_insert_only($i; $n) else add_one($i; $n) end ] | join("\n\n"))
       + "\n"
       end),
     drop_sql: (if $added == [] then "" else
@@ -249,11 +306,21 @@ def drop_one:
          end)
       + [ $auto[] | select(.owner_ok | not)
           | {level: "WARN", text: "\(.table): the Heroku role doesn't own it or can't create objects in its schema, so its owner must run the SQL"} ]
-      + [ $auto[] | select(.update_triggers != [])
+      + [ $auto[] | select(.chosen and .mode == "backfill")
+          | {level: "WARN", text: ("\(.table): chosen insert-only, but "
+              + (if .updates == null or .deletes == null then "Heroku has no statistics on it"
+                 else "Heroku has counted \(.updates) update(s) and \(.deletes) delete(s) on it \($since)" end)
+              + ". Bucardo can't replicate an update or delete of a row without a key, so its SQL fills the key on every row like the others")} ]
+      + [ $auto[] | select(.mode == "insert-only")
+          | {level: "INFO", text: "\(.table): insert-only: its SQL adds the key without the backfill. Heroku has counted \(.inserts // 0) insert(s) and no updates or deletes on it \($since). Rows from before keep a NULL key: Copy data copies them as they are and reports any update or delete of one, which Bucardo can't replicate"} ]
+      + [ $auto[] | select(.mode == "backfill" and .update_triggers != [])
           | {level: "WARN", text: "\(.table): the backfill updates every row once, which fires its UPDATE trigger(s) \(.update_triggers | join(", ")) for each row. Check that they don't change data (an updated_at column, an audit log)"} ]
       + [ $keyed[] | {level: "INFO", text: ("\(.table) has no primary key; Bucardo will use "
             + (if .key.marked then "the replication key pg-migrate added, " else "its unique index " end)
-            + "\(.key.index) \(.key | cols)")} ]
+            + "\(.key.index) \(.key | cols)"
+            + (if .key.marked and .insert_only
+               then ", added insert-only: rows from before it have none, and Copy data reports any update or delete of one"
+               else "" end))} ]
       + [ $keyed[] | select(.key.nullable and (.key.marked | not) and $nulls[.table] == "f")
           | {level: "WARN", text: "\(.table): the columns of \(.key.index) allow NULL. None has one now, but a row that gets one later won't replicate its updates and deletes (cutover's row counts would catch it)"} ]
       + [ $keyed[] | select(.key.nullable and ($nulls[.table] == "timeout" or $nulls[.table] == "error"))

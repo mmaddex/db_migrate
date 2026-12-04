@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# Copy every migrated table from Heroku to Render with pg_dump and
+# pg_restore, then start replication (start_sync.sh).
+#
+#   copy_data.sh [--jobs N]     N tables at a time (default COPY_JOBS, 4)
+#
+# In this order:
+#   1. start_sync.sh --configure-only configures Bucardo's sync and puts its
+#      triggers on every table on Heroku. From then on Heroku records every
+#      change in Bucardo's delta tables. Bucardo isn't running, so they wait
+#      there.
+#   2. Render's tables are emptied with TRUNCATE.
+#   3. A transaction on Heroku exports a snapshot, taken after step 1, and
+#      stays open until the copy ends. Every pg_dump reads from it, so the
+#      copy is one point in time.
+#   4. N tables at a time, largest first: pg_dump --data-only of one table,
+#      piped into pg_restore on Render in one transaction. Nothing is written
+#      to the sandbox's disk. Load schema deferred the indexes, so Render only
+#      maintains the primary keys and the unique indexes that foreign keys and
+#      Bucardo need while the rows load.
+#   5. start_sync.sh starts Bucardo with onetimecopy=0: it doesn't copy, it
+#      replays the changes recorded since step 1. A change made between steps
+#      1 and 3 is in the copy too. Bucardo replays a change by deleting the
+#      row on Render and copying Heroku's current version, so replaying it
+#      again is harmless.
+#
+# Insert-only tables (keys.sh insert-only): their rows from before the
+# replication key was added have none (NULL). The copy has them as they are
+# at the snapshot, but Bucardo can't replicate a later update or delete of
+# one: it records the NULL key and replays nothing. So between steps 1 and 3
+# a trigger on Heroku starts logging every such change, and the snapshot's
+# transaction list is kept in $STATE_DIR/copy.snapshot: old_row_changes
+# (lib.sh) reports the changes the copy doesn't have, status.sh shows them
+# as an error and cutover.sh refuses. The trigger, its function and the log
+# are in the bucardo schema, so Clean up Heroku removes them with Bucardo's.
+#
+# Why not Bucardo's onetimecopy: it copies one table at a time through
+# Bucardo, and a copy that restarts (Bucardo or a database restarting
+# mid-copy) empties each table on Render with DELETE. The deleted rows' space
+# stays in the table: a load test ended with tables two to three times their
+# size. TRUNCATE gives the space back.
+#
+# A rerun before the copy has finished empties Render's tables and copies
+# everything again, under a new snapshot. Once the data is copied, a rerun
+# only runs start_sync.sh. To copy again after that, run
+# reset_target.sh --confirm first.
+#
+# Long-running: the web app runs it detached through job.sh and tails its
+# log, so it survives a dropped connection or a redeploy of the app.
+set -euo pipefail
+# shellcheck source=sandbox/env.sh
+. "$(dirname "$0")/env.sh"
+ensure_run_user "$@"
+ensure_dirs
+acquire_lock
+require_env HEROKU_DATABASE_URL RENDER_DATABASE_URL
+
+JOBS="$COPY_JOBS"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --jobs) JOBS="${2:?--jobs needs a number}"; shift 2 ;;
+    *) die "unknown option $1" ;;
+  esac
+done
+case "$JOBS" in ''|*[!0-9]*|0) die "--jobs (COPY_JOBS) must be a whole number of at least 1, not '$JOBS'" ;; esac
+
+has_state schema.done || die "schema.sh has not completed; load the schema first"
+if has_state cutover.done; then
+  die "cutover already completed at $(state_time cutover.done); refusing to copy over Render"
+fi
+write_service_file
+
+# start_sync.sh runs under this script's lock (see acquire_lock in lib.sh).
+start_sync() { MIGRATE_LOCK_HELD=1 "$MIGRATE_HOME/start_sync.sh" "$@"; }
+
+if has_state copy.done; then
+  log "data already copied at $(state_time copy.done); starting the sync"
+  start_sync || die "the data is copied, but the sync didn't start (see above). Run copy_data.sh again once that's fixed: it skips the copy"
+  exit 0
+fi
+if has_state sync.started || bucardo_running; then
+  die "Bucardo is already replicating into Render, so the copy can't start over under it. Run reset_target.sh --confirm, then copy_data.sh again"
+fi
+use_client_tools
+
+# ------------------------------------------------------------- 1. triggers
+log "configuring Bucardo and putting its triggers on Heroku before the copy, so Heroku records every change made from now on"
+start_sync --configure-only || die "configuring Bucardo failed (see above). Fix that, then run copy_data.sh again"
+
+# ------------------------------------------- 1b. insert-only tables' old rows
+# The column keys.sh added insert-only, found by its comment.
+old_row_tables="$(psql_src -c "
+  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(a.attname)
+  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE $(migrated_tables_where) AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+    AND col_description(c.oid, a.attnum) LIKE 'pg-migrate replication key, insert-only%'
+  ORDER BY 1" </dev/null)" || die "could not list the insert-only tables on Heroku"
+if [ -n "$old_row_tables" ]; then
+  log "insert-only tables: $(cut -f1 <<<"$old_row_tables" | paste -sd' ' -). Bucardo can't replicate an update or delete of a row there without a key, so a trigger on Heroku logs any after the snapshot"
+  # SECURITY DEFINER, like Bucardo's own trigger functions: it runs with the
+  # rights of the role that created it, whichever role the app writes as.
+  psql_src <<'SQL' >/dev/null 2> >(redact >&2) || die "could not create the log of changes to old rows on Heroku (see above)"
+CREATE TABLE IF NOT EXISTS bucardo.pgmigrate_old_row_changes (
+  table_name text NOT NULL,
+  op text NOT NULL,
+  xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+  at timestamptz NOT NULL DEFAULT clock_timestamp());
+CREATE OR REPLACE FUNCTION bucardo.pgmigrate_old_row_change() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $pgm$
+BEGIN
+  INSERT INTO bucardo.pgmigrate_old_row_changes (table_name, op)
+  VALUES (format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME), TG_OP);
+  RETURN NULL;
+END
+$pgm$;
+SQL
+  # One table per transaction, with a short lock timeout: CREATE TRIGGER
+  # waits for the table's writers, and new writers wait behind it.
+  while IFS=$'\t' read -r t col; do
+    [ -n "$t" ] || continue
+    done_t=0
+    for attempt in 1 2 3 4 5; do
+      if err="$(psql_src -c "SET lock_timeout = '5s'" -c "
+           CREATE OR REPLACE TRIGGER bucardo_pgmigrate_old_rows AFTER UPDATE OR DELETE ON $t
+           FOR EACH ROW WHEN (OLD.$col IS NULL) EXECUTE FUNCTION bucardo.pgmigrate_old_row_change()" \
+           </dev/null 2>&1 >/dev/null)"; then
+        done_t=1; break
+      fi
+      warn "watching $t's old rows: attempt $attempt failed: $(printf '%s' "$err" | redact | head -n1)"
+      sleep $((attempt * 2))
+    done
+    [ $done_t = 1 ] || die "could not put the trigger that watches $t's old rows on Heroku. Retry Copy data when Heroku is quieter"
+  done <<<"$old_row_tables"
+  log "Heroku logs any update or delete of a row without a key in $(grep -c . <<<"$old_row_tables") insert-only table(s)"
+fi
+
+# The tables to copy, largest first so the longest copies start first.
+# Partitioned tables hold no rows of their own; their partitions are copied.
+tables="$(psql_src -c "
+  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE $(migrated_tables_where) AND c.relkind = 'r'
+  ORDER BY pg_relation_size(c.oid) DESC, 1" </dev/null)" || die "could not list Heroku's tables"
+total="$(printf '%s\n' "$tables" | grep -c . || true)"
+[ "$total" -gt 0 ] || die "Heroku has no tables in $SCHEMAS to copy"
+size="$(psql_src -c "
+  SELECT pg_size_pretty(sum(pg_relation_size(c.oid))) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE $(migrated_tables_where) AND c.relkind = 'r'" </dev/null)" || size="?"
+
+# -------------------------------------------------- 2. empty Render's tables
+dst_tables="$(list_tables psql_dst | paste -sd, -)"
+[ -n "$dst_tables" ] || die "Render has no tables in $SCHEMAS; run schema.sh first"
+log "emptying Render's tables with TRUNCATE, which also gives back the space of any earlier copy"
+psql_dst -c "SET lock_timeout = '60s'" -c "TRUNCATE $dst_tables" </dev/null >/dev/null 2> >(redact >&2) \
+  || die "TRUNCATE on Render failed (see above)"
+printf '%s\n' "$total" >"$COPY_TOTAL"
+: >"$COPY_COPIED"
+
+# ------------------------------------------------------------- 3. snapshot
+COPY_TMP="$(mktemp -d)"
+snap_pid=""
+finish() {
+  # Closing the FIFO ends the snapshot's psql; without a COMMIT, its
+  # read-only transaction rolls back.
+  { exec 8>&-; } 2>/dev/null || true
+  if [ -n "$snap_pid" ]; then wait "$snap_pid" 2>/dev/null || true; fi
+  rm -rf "$COPY_TMP"
+}
+trap finish EXIT
+
+# One psql session on Heroku, fed through a FIFO so its transaction stays
+# open while the copy runs. pg_dump can only take a snapshot while the
+# transaction that exported it is open.
+mkfifo "$COPY_TMP/snapshot.sql"
+psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
+snap_pid=$!
+exec 8>"$COPY_TMP/snapshot.sql"
+# The snapshot's transaction list goes first, in the same transaction: under
+# REPEATABLE READ both statements see the same snapshot, and once the ID is
+# there, the list is too.
+printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
+  "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
+  "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
+  "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8
+snapshot=""
+for _ in $(seq 1 120); do
+  if [ -s "$COPY_TMP/snapshot.id" ]; then
+    snapshot="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.id")"
+    [ -z "$snapshot" ] || break
+  fi
+  pid_alive "$snap_pid" || break
+  sleep 0.5
+done
+case "$snapshot" in
+  ''|*[!0-9A-Fa-f-]*) die "could not export a snapshot on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')" ;;
+esac
+xids="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.xids" 2>/dev/null || true)"
+case "$xids" in
+  [0-9]*:[0-9]*:*) case "$xids" in *[!0-9:,]*) xids="" ;; esac ;;
+  *) xids="" ;;
+esac
+[ -n "$xids" ] || die "could not read the snapshot's transactions on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')"
+# For old_row_changes (lib.sh): a logged change to an old row is in the copy
+# if its transaction is visible in this snapshot.
+printf '%s\n' "$xids" >"$STATE_DIR/copy.snapshot"
+log "snapshot $snapshot exported on Heroku, after Bucardo's triggers were in place"
+
+# --------------------------------------------------------------- 4. copy
+# Copies one table: pg_dump of its rows in the snapshot, piped into
+# pg_restore on Render in one transaction. On Render, session_replication_role
+# = replica turns off foreign key checks and triggers while the tables load
+# in any order (preflight checked the login can set it). After a failure,
+# tables not yet started are skipped: the rerun copies them all again anyway.
+copy_table() {
+  local t="$1" d start st err
+  [ ! -e "$COPY_TMP/stop" ] || return 0
+  d="$(mktemp -d "$COPY_TMP/t.XXXXXX")"
+  start=$(date +%s)
+  log "copying $t"
+  "$PG_DUMP" -d "$SRC_SERVICE" --snapshot="$COPY_SNAPSHOT" --data-only --format=custom --compress=0 \
+      --no-owner --no-privileges --strict-names --table="$t" 2>"$d/dump.err" |
+    PGOPTIONS="-c session_replication_role=replica -c statement_timeout=0 -c lock_timeout=0 -c client_min_messages=warning" \
+      "$PG_RESTORE" -d "$DST_SERVICE" --data-only --single-transaction --no-owner --no-privileges 2>"$d/restore.err"
+  st="${PIPESTATUS[0]} ${PIPESTATUS[1]}"
+  if [ "$st" = "0 0" ]; then
+    printf '%s\n' "$t" >>"$COPY_COPIED"
+    log "copied $t in $(( $(date +%s) - start ))s ($(grep -c . "$COPY_COPIED") of $(cat "$COPY_TOTAL") tables)"
+    return 0
+  fi
+  : >"$COPY_TMP/stop"
+  cat "$d/dump.err" "$d/restore.err" | redact >&2
+  err="$(cat "$d/restore.err" "$d/dump.err" | redact | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' | cut -c1-500)"
+  warn "copying $t failed after $(( $(date +%s) - start ))s (pg_dump exit ${st% *}, pg_restore exit ${st#* }): ${err:-no error message}"
+  printf '%s\t%s\n' "$t" "${err:-no error message}" >>"$COPY_TMP/failed"
+  return 1
+}
+
+log "copying $total table(s) ($size on Heroku) with $JOBS parallel job(s), largest first"
+started=$(date +%s)
+export COPY_SNAPSHOT="$snapshot" COPY_TMP PG_DUMP PG_RESTORE SRC_SERVICE DST_SERVICE PGSERVICEFILE COPY_TOTAL COPY_COPIED
+export -f copy_table log warn _log_line ts redact
+printf '%s\n' "$tables" | grep . | tr '\n' '\0' |
+  xargs -0 -r -P "$JOBS" -I{} bash -c 'copy_table "$1"' copy_data {} 8>&- || true
+
+# The snapshot is no longer needed: end its transaction now, so Heroku's
+# vacuum isn't held back while the sync starts. In a subshell: if the session
+# is gone, the write's SIGPIPE ends the subshell, not this script.
+( printf 'COMMIT;\n' >&8 ) 2>/dev/null || true
+exec 8>&-
+wait "$snap_pid" 2>/dev/null || warn "the snapshot's session on Heroku ended with an error: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')"
+snap_pid=""
+
+if [ -s "$COPY_TMP/failed" ]; then
+  failed="$(cut -f1 "$COPY_TMP/failed" | paste -sd' ' -)"
+  die "$(grep -c . "$COPY_TMP/failed") table(s) failed to copy: $failed (errors above). Tables not yet started were skipped. Run copy_data.sh again once that's fixed: it empties Render's tables and copies them all again"
+fi
+copied="$(grep -c . "$COPY_COPIED" || true)"
+[ "$copied" -eq "$total" ] || die "copied $copied of $total table(s), with no error reported. Run copy_data.sh again"
+mark_state copy.done
+log "copied $total table(s) in $(( $(date +%s) - started ))s"
+
+# ------------------------------------------------------ 5. start the sync
+log "starting the sync: Bucardo replays the changes Heroku recorded since its triggers went on"
+start_sync || die "the data is copied, but the sync didn't start (see above). Run copy_data.sh again once that's fixed: it skips the copy"

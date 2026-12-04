@@ -124,10 +124,10 @@ info "Heroku Postgres $(psql_src -c 'SHOW server_version'), Render Postgres $(ps
 # shellcheck disable=SC2086  # PG_CLIENT_MAJORS is a space-separated list
 if ! client_major="$(pick_client_major "$src_major" "$dst_major" $PG_CLIENT_MAJORS)"; then
   blocker "no client tools in this image can dump Heroku's Postgres $src_major (it has $PG_CLIENT_MAJORS); rebuild the image with $src_major in PG_CLIENT_MAJORS"
-elif ! client_pg_dump "$client_major" >/dev/null; then
-  blocker "pg_dump $client_major is not installed in this image (PG_CLIENT_MAJORS says it is); rebuild the image"
+elif ! client_pg_dump "$client_major" >/dev/null || ! client_pg_restore "$client_major" >/dev/null; then
+  blocker "pg_dump or pg_restore $client_major is not installed in this image (PG_CLIENT_MAJORS says it is); rebuild the image"
 else
-  info "schema.sh will dump with pg_dump $client_major"
+  info "schema.sh and copy_data.sh will use pg_dump and pg_restore $client_major"
   if [ "$dst_major" -lt "$src_major" ]; then
     warning "Render ($dst_major) is older than Heroku ($src_major); the schema may use features the target lacks"
   elif [ "$client_major" -gt "$dst_major" ]; then
@@ -140,8 +140,8 @@ else
 fi
 
 # -------------------------------------------- trigger-disable permission
-# The schema load and Bucardo disable triggers with session_replication_role
-# = replica. Render's default role can't set it, so the steps log in as a
+# The schema load, Copy data's pg_restore and Bucardo disable triggers with
+# session_replication_role = replica. Render's default role can't set it, so the steps log in as a
 # superuser on the same database instead. Preflight creates
 # MIGRATION_SUPER_USER as the app role, with the password the app generated
 # for this migration, and the only thing left for people is asking Render
@@ -392,7 +392,7 @@ gencols="$(psql_src -c "
   SELECT string_agg(DISTINCT quote_ident(n.nspname)||'.'||quote_ident(c.relname), ', ')
   FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE a.attgenerated <> '' AND NOT a.attisdropped AND $(migrated_tables_where)" 2>/dev/null || true)"
-[ -z "$gencols" ] || info "tables with generated columns; start_sync.sh excludes those columns from Bucardo's COPY (customcols) and Render computes them: $gencols"
+[ -z "$gencols" ] || info "tables with generated columns; pg_dump and Bucardo's COPY (customcols, which start_sync.sh adds) leave those columns out, and Render computes them: $gencols"
 
 unlogged="$(psql_src -c "
   SELECT string_agg(quote_ident(n.nspname)||'.'||quote_ident(c.relname), ', ' ORDER BY n.nspname, c.relname)
@@ -416,7 +416,7 @@ heroku_refs="$(psql_src -c "
 [ "$heroku_refs" = 0 ] || warning "$heroku_refs object(s) or settings reference the heroku_ext schema; check search_path and qualified names after cutover"
 
 if [ "$(psql_src -c "SELECT 1 FROM pg_namespace WHERE nspname = 'bucardo'")" = 1 ]; then
-  warning "a bucardo schema already exists on Heroku (left over from an earlier run?). start_sync.sh reuses it; cleanup_source.sh removes it"
+  warning "a bucardo schema already exists on Heroku (left over from an earlier run?). Copy data reuses it; cleanup_source.sh removes it"
 fi
 
 # --------------------------------------------------------- target state
