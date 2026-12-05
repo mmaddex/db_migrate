@@ -532,12 +532,17 @@ all of these.
 - Rows added to an extension's own tables are not migrated. Preflight warns
   about custom SRIDs in PostGIS's `spatial_ref_sys`, with SQL that adds them
   on Render, but not about other extensions' tables.
-- Copy data can fail with `too many connections for role` when the app
-  leaves pg-migrate and Bucardo no connections. Rerun it once the cause is
-  gone (docs/runbook.md, "If something goes wrong").
-  [docs/future-work.md](docs/future-work.md) proposes a connection check
-  before Bucardo starts. Copy data doesn't deadlock with the app's writes:
-  Bucardo adds its triggers one table at a time.
+- The app, pg-migrate and Bucardo usually share the Heroku user's
+  connection limit. Copy data counts the free connections before it changes
+  anything: with too few it copies fewer tables at once, and with none it
+  stops and says which applications hold them. A table whose connection is
+  refused mid-copy (`too many connections for role`) is tried again, up to 5
+  times. Bucardo has no such check: when the app leaves it no connections,
+  it can't log in to Heroku. Rerun the step once the cause is gone
+  (docs/runbook.md, "If something goes wrong").
+  [docs/future-work.md](docs/future-work.md) proposes a check before Bucardo
+  starts. Copy data doesn't deadlock with the app's writes: Bucardo adds its
+  triggers one table at a time.
 - An insert-only table (Replication keys) relies on Heroku's statistics and
   on you: the step only takes a table with no updates or deletes since the
   statistics were last reset, but a job that hasn't run since then doesn't

@@ -2,8 +2,11 @@
 
 This note records two ways **Start sync** failed in a load-test rehearsal and
 why. The deadlock is fixed: `start_sync.sh` has Bucardo validate the sync one
-table at a time (see "2. The deadlock" below). The connection check and the
-[Render Workflow](https://render.com/docs/workflows) are not built yet.
+table at a time (see "2. The deadlock" below). Copy data checks the
+connections it needs before it copies, and tries a table again when Heroku
+refuses its connection (see "1. Check connection headroom" below). The check
+before Bucardo starts and the [Render Workflow](https://render.com/docs/workflows)
+are not built yet.
 
 ## What happened
 
@@ -60,6 +63,11 @@ may not do this.
 ## Proposal
 
 ### 1. Check connection headroom before Bucardo starts
+
+Copy data does this for its own connections: `src_connections` in
+`sandbox/lib.sh` reads the limit, the sessions in use and who holds them,
+and `copy_data.sh` copies fewer tables at once, or stops, when they don't
+fit. `start_sync.sh` could use it the same way.
 
 Before `bucardo add db` and before `bucardo start`, log in to Heroku as the
 user in the Heroku database URL and compare:

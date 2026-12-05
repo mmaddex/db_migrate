@@ -21,7 +21,9 @@
 # Render) -> keys.sh insert-only -> keys.sh add -> preflight passes -> schema -> copy_data
 # (Bucardo's triggers, one snapshot, pg_dump | pg_restore, then the sync)
 # -> an old row of the insert-only table changes -> reset_target -> copy_data
-# failing on a table, then again -> build_indexes
+# stopping when Heroku's user has no connections to spare, then copying
+# fewer tables at once under a connection limit and failing on a table, then
+# again, trying a table whose connection Heroku refused -> build_indexes
 # (detached job) -> watchdog restart test -> Render outage while Bucardo
 # starts, healed by start_sync, then by the watchdog -> writes during replication ->
 # status with a locked table -> cutover -> verify -> cleanup_source -> verify -> keys.sh drop -> verify ->
@@ -60,6 +62,8 @@ dst_as() { local user="$1" pass="$2"; shift 2; "${COMPOSE[@]}" exec -T -e PGPASS
 app_dst() { dst_as migrator migrator-pass "$@"; }
 if [ "$E2E_SUPERUSER" = yes ]; then dst() { dst_as migration_super_user super-pass "$@"; }; else dst() { app_dst "$@"; }; fi
 admin_dst() { "${COMPOSE[@]}" exec -T target psql -X -q -v ON_ERROR_STOP=1 -At -U postgres -d app "$@"; }
+# The source's admin, standing in for Heroku: sets the app role's CONNECTION LIMIT.
+admin_src() { "${COMPOSE[@]}" exec -T source psql -X -q -v ON_ERROR_STOP=1 -At -U postgres -d app "$@"; }
 admin_nogrant() { "${COMPOSE[@]}" exec -T target-nogrant psql -X -q -v ON_ERROR_STOP=1 -At -U postgres -d app "$@"; }
 super_role_q="SELECT coalesce(string_agg(rolsuper::text || ' ' || rolpassword, ','), 'none') FROM pg_authid WHERE rolname = 'migration_super_user'"
 # The migrated tables: pg_tables rows that no extension owns. PostGIS's
@@ -575,16 +579,37 @@ mig /opt/migrate/status.sh --json | jq -e '.processes.bucardo == false and .proc
 pass "target empty, Bucardo stopped, local config cleared"
 
 # --------------------------------------------------------- second sync run
-step "copy_data.sh after reset, as a detached job, fails on a table Render rejects; the rerun copies every table again"
+# Heroku limits connections per user (the role's CONNECTION LIMIT). The
+# copy needs one for its snapshot, one per job and one spare for Status.
+step "copy_data.sh stops before anything changes when Heroku's user has no room for the copy"
+admin_src -c "ALTER ROLE app CONNECTION LIMIT 2"
+set +e; out="$(mig /opt/migrate/copy_data.sh 2>&1)"; rc=$?; set -e
+admin_src -c "ALTER ROLE app CONNECTION LIMIT -1"
+[ $rc -ne 0 ] || { printf '%s\n' "$out"; fail "copy_data.sh ran with room for no table on Heroku"; }
+grep -qE 'ERROR Heroku allows 2 connections for the user in HEROKU_DATABASE_URL, and [0-9]+ are in use \(.*\)\. Copy data needs 3 of them' <<<"$out" \
+  || { printf '%s\n' "$out"; fail "copy_data.sh didn't say Heroku's user has no room for the copy"; }
+! grep -q 'configuring Bucardo' <<<"$out" || { printf '%s\n' "$out"; fail "copy_data.sh configured Bucardo before it found no room"; }
+pass "stopped before configuring Bucardo: $(grep -o 'Heroku allows 2 connections.*needs 3 of them' <<<"$out")"
+
+step "copy_data.sh after reset, as a detached job, with a connection limit on Heroku's user, copies fewer tables at once and fails on a table Render rejects; the rerun copies every table again"
 start_writer
 # A CHECK that rejects every row, which session_replication_role doesn't
-# turn off: pg_restore's COPY into public.products fails.
+# turn off: pg_restore's COPY into public.products fails. Room for 5
+# connections, less the writer's when it has one open: fewer than the 4 jobs.
 admin_dst -c "ALTER TABLE public.products ADD CONSTRAINT e2e_reject CHECK (false) NOT VALID"
-mig /opt/migrate/job.sh start copy_data.sh >/dev/null
+admin_src -c "ALTER ROLE app CONNECTION LIMIT 5"
+mig env COPY_RETRY_SECONDS=1 /opt/migrate/job.sh start copy_data.sh >/dev/null
 set +e; mig /opt/migrate/job.sh wait copy_data.sh 600; rc=$?; set -e
+admin_src -c "ALTER ROLE app CONNECTION LIMIT -1"
 [ $rc -ne 0 ] || fail "copy_data.sh succeeded although Render rejects every row of public.products"
 mig /opt/migrate/job.sh tail copy_data.sh 40 | grep -q 'failed to copy: .*public\.products' \
   || { mig /opt/migrate/job.sh tail copy_data.sh 40; fail "copy_data didn't name the table that failed"; }
+copy_log="$(mig /opt/migrate/job.sh log copy_data.sh 0)"
+for want in 'WARN Heroku allows 5 connections for the user in HEROKU_DATABASE_URL, and [01] are in use \((none|[a-z-]+: 1 \(1 [a-z ]+\))\)\. Copying [23] table\(s\) at a time instead of 4' \
+            'with [23] parallel job\(s\)'; do
+  grep -qE -- "$want" <<<"$copy_log" || { printf '%s\n' "$copy_log" | head -30; fail "copy_data's job log lacks: $want"; }
+done
+pass "with room for 5 connections, copied $(grep -oE '[23] table\(s\) at a time instead of 4' <<<"$copy_log")"
 mig grep -q 'installing Bucardo' /var/lib/migrate/logs/migrate.log || fail "copy_data did not reinstall Bucardo after reset_target dropped it"
 st="$(mig /opt/migrate/status.sh --json)"
 jq -e '.phase == "schema-loaded" and (.phase_detail | test("last copy failed")) and .processes.bucardo == false and .healthy' >/dev/null <<<"$st" \
@@ -601,11 +626,35 @@ filenode="$(dst -c "SELECT pg_relation_filenode('public.products')")"
 src -c "ANALYZE public.orders"
 admin_dst -c "CREATE FUNCTION public.e2e_slow_row() RETURNS boolean LANGUAGE sql AS 'SELECT pg_sleep(0.0004) IS NOT NULL'"
 admin_dst -c "ALTER TABLE public.orders ADD CONSTRAINT e2e_slow CHECK (public.e2e_slow_row()) NOT VALID"
-mig env COPY_PROGRESS_SECONDS=1 /opt/migrate/job.sh start copy_data.sh >/dev/null
+# One table at a time. Once public.orders is loading, Heroku's user may have
+# no more connections than the snapshot's: the next table's pg_dump is
+# refused ("too many connections for role"), and copy_data must try it again
+# once the limit is lifted.
+mig env COPY_PROGRESS_SECONDS=1 COPY_JOBS=1 COPY_RETRY_SECONDS=2 /opt/migrate/job.sh start copy_data.sh >/dev/null
+wait_job_log() { # wait_job_log REGEX SECONDS
+  local deadline=$(( $(date +%s) + $2 ))
+  until mig /opt/migrate/job.sh log copy_data.sh 0 | grep -qE -- "$1"; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 0.5
+  done
+}
+wait_job_log '^pg_restore\[public\.orders\]: processing data for table "public\.orders"' 300 \
+  || { mig /opt/migrate/job.sh tail copy_data.sh 30; fail "the rerun never loaded public.orders"; }
+admin_src -c "ALTER ROLE app CONNECTION LIMIT 1"
+if ! wait_job_log 'copying public\.[a-z_]+ failed on a connection \(attempt 1 of 6\): .*too many connections for role "app"\. Trying again in 2s' 120; then
+  admin_src -c "ALTER ROLE app CONNECTION LIMIT -1"
+  mig /opt/migrate/job.sh tail copy_data.sh 30; fail "copy_data didn't try again a table whose connection Heroku refused"
+fi
+admin_src -c "ALTER ROLE app CONNECTION LIMIT -1"
 set +e; mig /opt/migrate/job.sh wait copy_data.sh 600; rc=$?; set -e
 copy_log="$(mig /opt/migrate/job.sh log copy_data.sh 0)"
 admin_dst -c "ALTER TABLE public.orders DROP CONSTRAINT e2e_slow" -c "DROP FUNCTION public.e2e_slow_row()"
 [ $rc = 0 ] || { printf '%s\n' "$copy_log" | tail -40; fail "the rerun of copy_data.sh failed"; }
+retried="$(grep -oE -m1 'copying public\.[a-z_]+ failed on a connection' <<<"$copy_log" | cut -d' ' -f2)"
+for want in "copying ${retried//./\\.} again \\(attempt [2-6] of 6\\)" "copied ${retried//./\\.} in [0-9]+s"; do
+  grep -qE -- "$want" <<<"$copy_log" || { printf '%s\n' "$copy_log" | grep -v '^[[:space:]]*$' | tail -40; fail "copy_data's job log lacks: $want"; }
+done
+pass "Heroku refused $retried's connection; copy_data tried it again and copied it: $(grep -oE -m1 "copying ${retried//./\\.} again \\(attempt [0-9]+ of 6\\)" <<<"$copy_log")"
 [ "$(dst -c "SELECT pg_relation_filenode('public.products')")" != "$filenode" ] || fail "the rerun didn't empty public.products with TRUNCATE"
 for want in 'using pg_dump \(PostgreSQL\) [0-9.]+.* and pg_restore \(PostgreSQL\) [0-9.]+' \
             'copying public\.orders \(~[0-9]+ rows, [0-9]+ [kMG]?B on Heroku\): pg_dump --snapshot=[0-9A-F-]+ --data-only --format=custom --compress=0 --table=public\.orders \| pg_restore --data-only --single-transaction --verbose' \

@@ -52,7 +52,7 @@
 # ("too many connections for role") is tried again, COPY_RETRIES times,
 # waiting COPY_RETRY_SECONDS longer each time, once Render confirms the table
 # is still empty. pg_restore copies in one transaction, so a failed one
-# leaves nothing behind. The snapshot's session is retried the same way.
+# leaves nothing behind.
 #
 # Why not Bucardo's onetimecopy: it copies one table at a time through
 # Bucardo, and a copy that restarts (Bucardo or a database restarting
@@ -243,43 +243,28 @@ trap finish EXIT
 # open while the copy runs. pg_dump can only take a snapshot while the
 # transaction that exported it is open.
 mkfifo "$COPY_TMP/snapshot.sql"
-attempt=1
-while :; do
-  rm -f "$COPY_TMP/snapshot.id" "$COPY_TMP/snapshot.xids"
-  psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
-  snap_pid=$!
-  exec 8>"$COPY_TMP/snapshot.sql"
-  # The snapshot's transaction list goes first, in the same transaction: under
-  # REPEATABLE READ both statements see the same snapshot, and once the ID is
-  # there, the list is too. In a subshell: if psql has already given up, the
-  # write's SIGPIPE ends the subshell, not this script.
-  ( printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
-      "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
-      "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
-      "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8 ) 2>/dev/null || true
-  snapshot=""
-  for _ in $(seq 1 120); do
-    if [ -s "$COPY_TMP/snapshot.id" ]; then
-      snapshot="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.id")"
-      [ -z "$snapshot" ] || break
-    fi
-    pid_alive "$snap_pid" || break
-    sleep 0.5
-  done
-  case "$snapshot" in ''|*[!0-9A-Fa-f-]*) ;; *) break ;; esac
-  # End the session before anything else: its transaction rolls back.
-  exec 8>&-
-  wait "$snap_pid" 2>/dev/null || true
-  snap_pid=""
-  snap_err="$(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')"
-  if [ "$attempt" -gt "$COPY_RETRIES" ] || ! connection_error "$COPY_TMP/snapshot.err"; then
-    die "could not export a snapshot on Heroku: $snap_err"
+psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
+snap_pid=$!
+exec 8>"$COPY_TMP/snapshot.sql"
+# The snapshot's transaction list goes first, in the same transaction: under
+# REPEATABLE READ both statements see the same snapshot, and once the ID is
+# there, the list is too.
+printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
+  "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
+  "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
+  "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8
+snapshot=""
+for _ in $(seq 1 120); do
+  if [ -s "$COPY_TMP/snapshot.id" ]; then
+    snapshot="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.id")"
+    [ -z "$snapshot" ] || break
   fi
-  wait_s=$(( attempt * COPY_RETRY_SECONDS ))
-  warn "could not export a snapshot on Heroku (attempt $attempt of $((COPY_RETRIES + 1))): ${snap_err}. Trying again in ${wait_s}s"
-  sleep "$wait_s"
-  attempt=$((attempt + 1))
+  pid_alive "$snap_pid" || break
+  sleep 0.5
 done
+case "$snapshot" in
+  ''|*[!0-9A-Fa-f-]*) die "could not export a snapshot on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')" ;;
+esac
 xids="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.xids" 2>/dev/null || true)"
 case "$xids" in
   [0-9]*:[0-9]*:*) case "$xids" in *[!0-9:,]*) xids="" ;; esac ;;

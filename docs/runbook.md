@@ -456,14 +456,20 @@ are in `sandbox/`.
   or a new migration), then rerun Copy data. A rerun in the old sandbox
   needs writes to stop while it adds the triggers. See
   [future-work.md](future-work.md).
-- **Copy data failed with `too many connections for role`.** Heroku limits
-  connections per database user, and your app, pg-migrate and Bucardo
-  usually share that user. Copy data uses `COPY_JOBS` connections plus one
-  for its snapshot, and Bucardo needs several of its own while it runs.
-  `heroku pg:info` shows the connections in use and the limit. Free some,
-  for example by lowering your app's pool size or scaling down a process
-  type that holds idle connections, then run Copy data again. See
-  [future-work.md](future-work.md).
+- **Copy data stopped with `Copy data needs 3 of them`, or failed with
+  `too many connections for role`.** Heroku limits connections per database
+  user, and your app, pg-migrate and Bucardo usually share that user. Copy
+  data needs one connection for its snapshot, one per table it copies at
+  once (`COPY_JOBS`, default 4) and one for Status, and Bucardo needs
+  several of its own while it runs. Before it changes anything, Copy data
+  logs the limit and who holds the connections, by application name. With
+  too few free it copies fewer tables at once; with none it stops. A table
+  whose connection is refused mid-copy is tried again up to 5 times
+  (`COPY_RETRIES`), 10, 20, 30, 40 and 50 seconds apart, so this error means
+  the connections stayed full for minutes. Free some, for example by
+  lowering your app's pool size or scaling down a process type that holds
+  idle connections, then run Copy data again. `heroku pg:info` shows the
+  connections in use and the limit. See [future-work.md](future-work.md).
 - **Status says Heroku changed rows that have no replication key.** A row
   from before the key was added to an insert-only table was updated or
   deleted after the copy. Bucardo can't replicate that, so Render still has
