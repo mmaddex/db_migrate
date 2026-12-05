@@ -9,14 +9,28 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmtNum = (n) => (n == null ? '–' : Number(n).toLocaleString('en-US'));
 
 // ------------------------------------------------------------------ api
+// The deploy this page came from: X-PGM-Version of the first answer. Each
+// answer names the deploy that sent it, so a page left open across a deploy
+// asks to be reloaded, and the server refuses its steps until it is.
+let pageVersion = null;
+function noteVersion(res) {
+  const v = res.headers.get('X-PGM-Version');
+  if (v == null) return;
+  if (pageVersion == null) pageVersion = v;
+  else if (v !== pageVersion) $('#update-banner').hidden = false;
+}
+$('#update-reload').addEventListener('click', () => location.reload());
+
 async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (method !== 'GET') {
     opts.headers['Content-Type'] = 'application/json';
     opts.headers['X-PGM-Request'] = '1';
+    if (pageVersion != null) opts.headers['X-PGM-Version'] = pageVersion;
     opts.body = JSON.stringify(body ?? {});
   }
   const res = await fetch(path, opts);
+  noteVersion(res);
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }

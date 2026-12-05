@@ -950,9 +950,12 @@ async def test_run_it_for_me_runs_only_sql_a_preflight_warning_showed(database_u
     entries the report shows exactly, with a matching hash. Run it for me runs
     fix.sh with that hash, refuses any other, and preflight runs again after."""
     other = "SELECT 1;"
+    stray = "SELECT 2;"
     fixes = [{"sha": SRID_SHA, "db": "render", "sql": SRID_SQL},
-             # Not shown in the report, a hash that doesn't match, an unknown database:
+             # Not shown in the report, shown only in a line the page prints as plain text (an
+             # unpaired backtick), a hash that doesn't match, an unknown database:
              {"sha": hashlib.sha256(other.encode()).hexdigest(), "db": "render", "sql": other},
+             {"sha": hashlib.sha256(stray.encode()).hexdigest(), "db": "render", "sql": stray},
              {"sha": "b" * 64, "db": "render", "sql": SUPPORT_SQL},
              {"sha": hashlib.sha256(SUPPORT_SQL.encode()).hexdigest(), "db": "elsewhere", "sql": SUPPORT_SQL}]
     ops = FakeOps()
@@ -960,7 +963,8 @@ async def test_run_it_for_me_runs_only_sql_a_preflight_warning_showed(database_u
         "preflight.sh": (f"BLOCKER: To fix, ask Render support to run `{SUPPORT_SQL}`, then run preflight again.\n"
                          f"WARN:    Heroku's public.spatial_ref_sys has 1 custom SRID(s). To fix, run this on Render, "
                          f"then run preflight again: `{SRID_SQL}` If Render answers permission denied, ask support.\n"
-                         "RESULT: fail (1 blocker(s), 1 warning(s))\n", 1),
+                         f"WARN:    run `{stray}` on Render, or the stray ` in this line\n"
+                         "RESULT: fail (1 blocker(s), 2 warning(s))\n", 1),
         "fix.sh": (f"=== Render: psql -f {SRID_SHA}.sql\nINSERT 0 1\n=== Render: done\n", 0)})
     async with running(make_cfg(database_url), ops) as (app, c):
         await create(c)
@@ -1079,3 +1083,98 @@ async def test_keys_plan_with_a_bad_hash_cant_be_run(database_url):
         assert (await c.get("/api/migrations/acme")).json()["keys_plan"]["add_sha"] == ""
         r = await c.post("/api/migrations/acme/actions/add_keys", json={"confirm": "acme", "expect": "not-a-hash; rm -rf /"})
         assert r.status_code == 409
+
+
+def markers_handler(markers: set, outputs: dict):
+    """remote_script_handler, plus the sandbox's state markers (copy.done, ...)."""
+    inner = remote_script_handler(outputs)
+
+    def handle(sid, cmd):
+        if cmd.startswith("test -e /var/lib/migrate/state/"):
+            return ExecResult(0 if cmd.rsplit("/", 1)[1] in markers else 1, "", "")
+        return inner(sid, cmd)
+    return handle
+
+
+def started_scripts(ops):
+    return [c[2].split()[2] for c in ops.calls if c[0] == "exec" and c[2].startswith("/opt/migrate/job.sh start ")]
+
+
+async def test_start_sync_before_the_copy_runs_copy_data(database_url):
+    """start_sync.sh refuses to start Bucardo before the copy, so a Start sync
+    asked for then (a page from before Copy data, or the API) runs
+    copy_data.sh, which starts the sync once pg_restore has copied every table."""
+    ops = FakeOps()
+    markers: set = set()
+    ops.exec_handler = markers_handler(markers, {"copy_data.sh": ("copied 3 table(s); sync started\n", 0)})
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        await _new_sandbox(app, ops, idle=0)
+        assert (await c.post("/api/migrations/acme/actions/start_sync", json={})).status_code == 202
+        job = await wait_job(c, "acme", "start_sync")
+        assert job["state"] == "succeeded"
+        assert started_scripts(ops) == ["copy_data.sh"]
+        log = (await c.get(f"/api/migrations/acme/jobs/{job['id']}/log")).json()["text"]
+        assert "hasn't been copied yet, so this runs Copy data (copy_data.sh)" in log
+        assert "copied 3 table(s); sync started" in log
+
+        # Once the data is copied, Start sync reruns start_sync.sh.
+        markers |= {"copy.done", "sync.started"}
+        assert (await c.post("/api/migrations/acme/actions/start_sync", json={})).status_code == 202
+        await _n_migration_jobs(c, "start_sync", 2)
+        await wait_for("the second Start sync", lambda: _all_done(c, "start_sync"), 10)
+        assert started_scripts(ops) == ["copy_data.sh", "start_sync.sh"]
+
+
+async def _all_done(c, action):
+    jobs = (await c.get("/api/migrations/acme")).json()["jobs"]
+    return all(j["state"] not in ("queued", "running") for j in jobs if j["action"] == action) or None
+
+
+@pytest.mark.parametrize("markers, queued", [
+    ({"copy.done"}, True),                    # copied, but starting the sync failed
+    (set(), False),                           # the copy itself failed: a rerun copies again
+    ({"copy.done", "sync.started"}, False),   # the sync started; something after it failed
+])
+async def test_a_copy_whose_sync_didnt_start_queues_start_sync(database_url, markers, queued):
+    ops = FakeOps()
+    ops.exec_handler = markers_handler(markers, {"copy_data.sh": ("ERROR Bucardo did not start\n", 1),
+                                                 "start_sync.sh": ("sync started\n", 0)})
+    async with running(make_cfg(database_url), ops) as (app, c):
+        await create(c)
+        await _new_sandbox(app, ops, idle=0)
+        assert (await c.post("/api/migrations/acme/actions/copy_data", json={})).status_code == 202
+        job = await wait_job(c, "acme", "copy_data")
+        assert job["state"] == "failed"
+        log = (await c.get(f"/api/migrations/acme/jobs/{job['id']}/log")).json()["text"]
+        if queued:
+            assert "the data is copied, but the sync didn't start: queued Start sync" in log
+            ss = await wait_job(c, "acme", "start_sync")
+            assert ss["state"] == "succeeded"
+            assert started_scripts(ops) == ["copy_data.sh", "start_sync.sh"]
+        else:
+            await asyncio.sleep(0.5)  # time enough for a Start sync to be queued and run
+            assert "queued Start sync" not in log
+            assert [j["action"] for j in (await c.get("/api/migrations/acme")).json()["jobs"]] == ["copy_data"]
+            assert started_scripts(ops) == ["copy_data.sh"]
+
+
+async def test_a_page_from_an_earlier_deploy_must_reload_before_its_steps_run(database_url):
+    """Every answer names the deploy (X-PGM-Version). A browser request (it
+    sends Sec-Fetch-Mode) that changes something must carry the version its
+    page loaded from; a page left open across a deploy is told to reload."""
+    async with running(make_cfg(database_url, git_sha="newdeploy123"), FakeOps()) as (app, c):
+        r = await c.get("/api/system")
+        assert r.headers["X-PGM-Version"] == "newdeploy123"
+        body = {"id": "acme", "heroku_url": HEROKU, "render_url": RENDER}
+        for hdrs in ({"Sec-Fetch-Mode": "cors"}, {"Sec-Fetch-Mode": "cors", "X-PGM-Version": "olddeploy456"}):
+            r = await c.post("/api/migrations", json=body, headers=hdrs)
+            assert r.status_code == 409 and r.json()["reload"] is True, r.text
+            assert "reload the page" in r.json()["error"]
+            assert r.headers["X-PGM-Version"] == "newdeploy123"
+        assert (await c.get("/api/migrations")).json() == []
+        r = await c.post("/api/migrations", json=body, headers={"Sec-Fetch-Mode": "cors", "X-PGM-Version": "newdeploy123"})
+        assert r.status_code == 201, r.text
+        # Scripts send no Sec-Fetch-Mode, and need no version.
+        r = await c.post("/api/migrations", json={**body, "id": "acme2"})
+        assert r.status_code == 201, r.text

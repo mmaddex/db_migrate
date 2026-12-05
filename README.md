@@ -256,7 +256,10 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
 
    If a table fails, the step stops. A rerun empties Render's tables and
    copies them all again. Once the data is copied, a rerun only starts the
-   sync. A watchdog restarts Bucardo or the local Postgres if either stops.
+   sync. If the copy finished but starting the sync failed, the app queues
+   **Start sync** itself. A Start sync asked for before the data is copied
+   (by the API, or by a page loaded before Copy data existed) runs Copy
+   data instead. A watchdog restarts Bucardo or the local Postgres if either stops.
    It also restarts Bucardo when it's running without the sync, which
    happens when a database was unreachable as Bucardo started.
 4. **Build indexes** creates every deferred index `CONCURRENTLY` on Render
@@ -310,6 +313,10 @@ restart of the web app therefore resumes running jobs instead of losing
 them. Status (phase, row counts, copy and index progress) comes from the
 databases, refreshed every 30 seconds while a step runs or Bucardo
 replicates.
+
+A page left open across a deploy of the app shows **pg-migrate was
+updated** with a Reload button. Until it's reloaded, the app refuses the
+steps it asks for, because the new deploy's steps may differ.
 
 ### Suspending between steps
 

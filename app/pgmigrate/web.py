@@ -451,7 +451,7 @@ def create_app(cfg: Config, store: Store | None = None, ops: RenderOps | None = 
             await store.close()
 
     app = Starlette(routes=routes, lifespan=lifespan,
-                    middleware=[Middleware(Guard, authenticator=authenticator)])
+                    middleware=[Middleware(Guard, authenticator=authenticator, version=cfg.git_sha)])
     app.state.cfg, app.state.store, app.state.worker, app.state.engine = cfg, store, worker, engine
     app.state.authenticator = authenticator
     return app
@@ -468,11 +468,18 @@ class Guard(BaseHTTPMiddleware):
       could make a signed-in browser send a POST, and the platform would add
       the token. So state-changing requests must also be JSON with
       X-PGM-Request: 1 and, if the browser sends one, a same-origin Origin.
+    * A page loaded before a deploy runs that deploy's runbook, which can
+      ask for steps in an order the new one doesn't (e.g. Start sync before
+      Copy data). Every response says which deploy answered (X-PGM-Version),
+      the page sends back the one it loaded from, and a state-changing
+      request from a browser (Sec-Fetch-Mode) with any other is refused, so
+      the person reloads. Scripts don't send Sec-Fetch-Mode.
     """
 
-    def __init__(self, app, authenticator: Authenticator | None):
+    def __init__(self, app, authenticator: Authenticator | None, version: str = ""):
         super().__init__(app)
         self.auth = authenticator
+        self.version = version
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path == "/healthz":
@@ -502,8 +509,14 @@ class Guard(BaseHTTPMiddleware):
             origin = request.headers.get("origin")
             if origin and urlsplit(origin).netloc.lower() != (request.headers.get("host") or "").lower():
                 return err(403, "cross-origin request refused")
+            if request.headers.get("sec-fetch-mode") and request.headers.get("x-pgm-version") != self.version:
+                resp = err(409, "pg-migrate was updated since this page loaded, and its steps may have changed: "
+                                "reload the page, then try again", reload=True)
+                resp.headers["X-PGM-Version"] = self.version
+                return resp
         resp = await call_next(request)
         h = resp.headers
+        h["X-PGM-Version"] = self.version
         h["X-Content-Type-Options"] = "nosniff"
         h["Referrer-Policy"] = "no-referrer"
         h["X-Frame-Options"] = "DENY"

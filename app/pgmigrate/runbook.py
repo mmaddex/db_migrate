@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 
 from .config import Config, migration_network_policy
 from .render_ops import ASLEEP, OpsError, RenderOps
-from .store import Store
+from .store import Busy, Store
 from .vault import SecretBox, new_superuser_secret, redact, secret_strings
 
 log = logging.getLogger("pgmigrate.runbook")
@@ -80,6 +80,7 @@ ACTIONS: list[Action] = [
     Action("copy_data", "Copy data", "remote", "copy_data.sh"),
     # Rerunning start_sync.sh heals Bucardo, control Postgres and the watchdog
     # (the "Restart Bucardo / watchdog" button). Copy data starts it first.
+    # Before the data is copied it runs copy_data.sh instead (do_remote).
     Action("start_sync", "Start sync", "remote", "start_sync.sh"),
     Action("build_indexes", "Build indexes", "remote", "build_indexes.sh"),
     Action("status_exact", "Exact row counts", "remote", "status.sh", ("--exact",), read_only=True),
@@ -105,6 +106,8 @@ ARTIFACT_LIMIT = 200 * 1024 * 1024
 # keys.sh's plan: which tables need a replication key, and the SQL that adds
 # or removes them. Written by preflight, and again after Add or Remove.
 KEYS_PLAN = "/var/lib/migrate/artifacts/keys/plan.json"
+# The sandbox's state markers (env.sh STATE_DIR), e.g. copy.done.
+STATE_DIR = "/var/lib/migrate/state"
 # The SQL preflight's warnings offer that the app may run (fix.sh).
 FIXES = "/var/lib/migrate/artifacts/fixes/fixes.json"
 FIX_DBS = {"render", "heroku"}
@@ -233,11 +236,14 @@ class Engine:
         if migration is not None:
             await self.record_results(ctx, action, state)
         await self.store.finish_job(job["id"], state, code)
+        if migration is not None:
+            await self.queue_next(ctx, action, state)
         if migration is not None and self.on_migration_changed:
             self.on_migration_changed(migration["id"])
 
     async def record_results(self, ctx: Ctx, action: Action | None, state: str) -> None:
         mid = ctx.migration["id"]
+        await self.check_sync_after_copy(ctx, action, state)
         if action and action.name == "preflight":
             await self.record_preflight(ctx, state)
         if action and action.name in ("add_keys", "drop_keys", "keys_insert_only") and ctx.data.get("started"):
@@ -254,9 +260,45 @@ class Engine:
         if action and action.name == "cleanup_source" and state == "succeeded":
             await self.store.update_migration(mid, cleanup_done_at=datetime.now(timezone.utc))
 
+    async def check_sync_after_copy(self, ctx: Ctx, action: Action | None, state: str) -> None:
+        """copy_data.sh starts the sync once pg_restore has copied every
+        table. If the copy finished but starting the sync failed, the runbook
+        queues Start sync (queue_next): its rerun of start_sync.sh skips each
+        step that is already done."""
+        if not (action and ctx.data.get("script") == "copy_data.sh" and state == "failed"):
+            return
+        try:
+            if not await self.has_marker(ctx, "copy.done") or await self.has_marker(ctx, "sync.started"):
+                return
+        except (JobFailed, OpsError) as e:
+            await self.note(ctx, f"WARN could not check whether the copy finished: {e}")
+            return
+        ctx.data["then"] = "start_sync"
+        await self.note(ctx, "the data is copied, but the sync didn't start: queued Start sync")
+
+    async def queue_next(self, ctx: Ctx, action: Action | None, state: str) -> None:
+        """Queues the step check_sync_after_copy chose, once this job has
+        finished: a step that isn't read-only can't be queued while another runs."""
+        if ctx.data.get("then") != "start_sync":
+            return
+        ss = BY_NAME["start_sync"]
+        try:
+            await self.store.create_job(migration_id=ctx.migration["id"], action=ss.name, label=ss.label,
+                                        read_only=False, started_by=ctx.job.get("started_by"))
+        except Busy as e:
+            log.warning("migration %s: could not queue Start sync after the copy: %s", ctx.migration["id"], e)
+
+    async def has_marker(self, ctx: Ctx, name: str) -> bool:
+        """Whether the sandbox has state marker name (e.g. copy.done)."""
+        r = await self.ops.exec(ctx.migration["sandbox_id"], f"test -e {STATE_DIR}/{name}", timeout=60)
+        if r.exit_code not in (0, 1):
+            raise JobFailed(f"could not check the sandbox for {name}: {(r.stderr or r.stdout).strip()}")
+        return r.exit_code == 0
+
     async def on_cancel(self, ctx: Ctx, action: Action | None) -> None:
         if action and action.kind == "remote" and ctx.data.get("started") and ctx.migration:
-            await self.ops.exec(ctx.migration["sandbox_id"], f"/opt/migrate/job.sh stop {action.script}", timeout=60)
+            script = ctx.data.get("script") or action.script
+            await self.ops.exec(ctx.migration["sandbox_id"], f"/opt/migrate/job.sh stop {script}", timeout=60)
         if action and action.kind == "build" and ctx.data.get("build_sandbox_id"):
             await self.ops.terminate(ctx.data["build_sandbox_id"])
 
@@ -277,11 +319,19 @@ class Engine:
 
     async def do_remote(self, ctx: Ctx, action: Action) -> int:
         sid = await self.require_sandbox(ctx)
-        script = action.script
+        script = ctx.data.get("script") or action.script
         if not ctx.data.get("started"):
+            args = list(action.args)
+            if action.name == "start_sync" and not await self.has_marker(ctx, "copy.done"):
+                # start_sync.sh refuses to start Bucardo before the copy, and
+                # Copy data starts the sync once pg_restore has copied every table.
+                script, args = "copy_data.sh", []
+                await self.note(ctx, "Render's data hasn't been copied yet, so this runs Copy data (copy_data.sh): "
+                                     "it copies every table with pg_dump and pg_restore, then starts the sync")
+            ctx.data["script"] = script
             # Per-job arguments (web.py sets them, e.g. keys.sh --expect <sha>).
             extra = [a for a in ctx.data.get("args", []) if isinstance(a, str)]
-            cmd = "/opt/migrate/job.sh start " + shlex.join([script, *action.args, *extra])
+            cmd = "/opt/migrate/job.sh start " + shlex.join([script, *args, *extra])
             r = await self.ops.exec(sid, cmd, timeout=90)
             if not r.ok:
                 await self.say(ctx, r.stdout + r.stderr)

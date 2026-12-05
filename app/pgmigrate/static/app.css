@@ -251,6 +251,7 @@ details[open] > summary { margin-bottom: 12px; }
 .notice { border: 1px solid var(--border); border-radius: var(--radius-control); padding: 10px 12px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
 .notice.bad { border-color: color-mix(in oklab, var(--error) 50%, var(--bg)); background: var(--error-bg); color: var(--error-text); }
 .notice.warn { border-color: color-mix(in oklab, var(--warn) 50%, var(--bg)); background: var(--warn-bg); color: var(--text); }
+.update-banner { max-width: 1280px; margin: 12px auto 0; padding: 0 32px; }
 .notice.ok { border-color: color-mix(in oklab, var(--success) 40%, var(--bg)); background: var(--success-bg); color: var(--text); }
 ul.plain { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .log {
