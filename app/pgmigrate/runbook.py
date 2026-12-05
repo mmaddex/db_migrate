@@ -327,7 +327,7 @@ class Engine:
                 # Copy data starts the sync once pg_restore has copied every table.
                 script, args = "copy_data.sh", []
                 await self.note(ctx, "Render's data hasn't been copied yet, so this runs Copy data (copy_data.sh): "
-                                     "it copies every table with pg_dump and pg_restore, then starts the sync")
+                                     "it copies every table with pg_dump and pg_restore, a large one in chunks, then starts the sync")
             ctx.data["script"] = script
             # Per-job arguments (web.py sets them, e.g. keys.sh --expect <sha>).
             extra = [a for a in ctx.data.get("args", []) if isinstance(a, str)]

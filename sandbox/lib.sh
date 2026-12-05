@@ -721,6 +721,117 @@ connection_error() { # FILE...
   cat "$@" 2>/dev/null | grep -qiE 'too many connections|too many clients|remaining connection slots are reserved|server closed the connection unexpectedly|could not receive data from server|could not send data to server|SSL SYSCALL error|SSL connection has been closed unexpectedly|terminating connection due to administrator command|the database system is (starting up|shutting down|in recovery mode|not yet accepting connections)|Connection refused|Connection timed out|Connection reset by peer|timeout expired|could not translate host name|Network is unreachable|no connection to the server'
 }
 
+# ------------------------------------------------------------- copy plan --
+# Copy data copies a table as one stream unless it's larger than a chunk.
+# Then it copies the table in chunks, each a range of its blocks on Heroku
+# (ctid ranges), all from the same snapshot, so more than one job can copy
+# that table at once. A job is one connection on each side, whatever it
+# copies, so splitting doesn't add connections; COPY_JOBS does.
+
+# Whether COPY_CHUNK_MB is a value copy_chunk_bytes takes: auto, 0 (never
+# split) or a whole number of MB.
+copy_chunk_mb_ok() { # VALUE
+  case "$1" in auto) return 0 ;; ''|*[!0-9]*) return 1 ;; esac
+}
+
+# The chunk size in bytes for TOTAL bytes of tables copied by JOBS jobs, 0
+# for no splitting. CHUNK_MB auto aims at about 8 items per job, so the job
+# that gets the last item finishes soon after the others, between 1 GB and
+# 32 GB a chunk.
+copy_chunk_bytes() { # TOTAL JOBS CHUNK_MB
+  awk -v total="$1" -v jobs="$2" -v mb="$3" 'BEGIN {
+    if (mb == "auto") {
+      c = total / (jobs * 8)
+      if (c < 1024 ^ 3) c = 1024 ^ 3
+      if (c > 32 * 1024 ^ 3) c = 32 * 1024 ^ 3
+    } else c = mb * 1024 * 1024
+    printf "%.0f\n", c
+  }'
+}
+
+# 1 if Heroku can read a range of a table's blocks without scanning the rest
+# (TID range scans, Postgres 14 and later), otherwise 0: then no table is
+# split, as each chunk would scan the whole table.
+copy_split_ok() {
+  local v
+  v="$(psql_src -c "SELECT current_setting('server_version_num')::int >= 140000" </dev/null)" || return 1
+  if [ "$v" = t ]; then echo 1; else echo 0; fi
+}
+
+# The migrated tables on Heroku, one per line: name, heap blocks (what
+# chunks divide) and size with TOAST (what they're balanced by).
+copy_sizes() {
+  psql_src -c "
+    SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname),
+           pg_relation_size(c.oid) / current_setting('block_size')::bigint, pg_table_size(c.oid)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE $(migrated_tables_where) AND c.relkind = 'r'
+    ORDER BY 1" </dev/null
+}
+
+# Reads copy_sizes' lines and prints the items to copy, largest first:
+#   table<TAB>part<TAB>parts<TAB>first block<TAB>end block<TAB>bytes<TAB>table bytes
+# A table larger than a chunk is split into equal block ranges (end block
+# not included), parts > 1. Its last range has no end block (-), so it also
+# holds rows in blocks added after copy_sizes ran. A table that isn't split
+# is one item, part 1 of 1, with - for both blocks. SPLIT_OK is
+# copy_split_ok's answer.
+copy_plan() { # JOBS CHUNK_MB SPLIT_OK
+  local sizes total chunk=0
+  sizes="$(cat)"
+  total="$(printf '%s\n' "$sizes" | awk -F'\t' '{ s += $3 } END { printf "%.0f\n", s }')"
+  [ "$3" != 1 ] || chunk="$(copy_chunk_bytes "$total" "$1" "$2")"
+  printf '%s\n' "$sizes" | awk -F'\t' -v chunk="$chunk" '
+    function ceil(x) { return (x == int(x)) ? x : int(x) + 1 }
+    NF >= 3 && $1 != "" {
+      blocks = $2 + 0; bytes = $3 + 0; n = 1
+      if (chunk > 0 && bytes > chunk && blocks > 1) {
+        n = ceil(bytes / chunk)
+        if (n > blocks) n = blocks
+        per = ceil(blocks / n)
+        n = ceil(blocks / per)
+      }
+      if (n == 1) { printf "%s\t1\t1\t-\t-\t%.0f\t%.0f\n", $1, bytes, bytes; next }
+      for (p = 0; p < n; p++)
+        printf "%s\t%d\t%d\t%.0f\t%s\t%.0f\t%.0f\n", $1, p + 1, n, p * per,
+          (p == n - 1 ? "-" : sprintf("%.0f", (p + 1) * per)), bytes / n, bytes
+    }' | sort -t "$(printf '\t')" -k6,6nr -k1,1 -k2,2n
+}
+
+# One line on copy_plan's items, read from stdin, for preflight and the
+# Copy data log: the size, the largest table and its share, and what is
+# split. The arguments are the ones copy_plan had.
+copy_plan_summary() { # JOBS CHUNK_MB SPLIT_OK
+  local plan total chunk=0
+  plan="$(cat)"
+  total="$(printf '%s\n' "$plan" | awk -F'\t' '$2 == 1 { s += $7 } END { printf "%.0f\n", s }')"
+  [ "$3" != 1 ] || chunk="$(copy_chunk_bytes "$total" "$1" "$2")"
+  printf '%s\n' "$plan" | awk -F'\t' -v jobs="$1" -v mb="$2" -v split_ok="$3" -v chunk="$chunk" '
+    function pretty(b,   u, i) {
+      split("bytes kB MB GB TB PB", u, " ")
+      for (i = 1; b >= 10240 && i < 6; i++) b /= 1024
+      return sprintf("%.0f %s", b, u[i])
+    }
+    NF >= 7 && $1 != "" {
+      items++
+      if ($2 == 1) { tables++; total += $7; if ($7 > max) { max = $7; big = $1 } }
+      if ($3 > 1) { chunks++; if ($2 == 1) split_tables++ }
+    }
+    END {
+      if (!tables) { print "no tables to copy"; exit }
+      s = sprintf("%d table(s), %s; the largest, %s, is %s (%.0f%%). ", tables, pretty(total), big, pretty(max), total ? max * 100 / total : 0)
+      if (split_ok != 1)
+        s = s "No table is split: Heroku is older than Postgres 14, so reading part of a table would scan all of it"
+      else if (mb == "0")
+        s = s "No table is split: COPY_CHUNK_MB is 0"
+      else if (!split_tables)
+        s = s sprintf("No table is larger than a chunk (%s, COPY_CHUNK_MB=%s), so none is split", pretty(chunk), mb)
+      else
+        s = s sprintf("%d table(s) larger than a chunk (%s, COPY_CHUNK_MB=%s) are split into %d chunks", split_tables, pretty(chunk), mb, chunks)
+      printf "%s; %d job(s) copy %d item(s), largest first\n", s, jobs, items
+    }'
+}
+
 watchdog_pid() { [ -r "$STATE_DIR/watchdog.pid" ] && tr -dc '0-9' <"$STATE_DIR/watchdog.pid"; }
 watchdog_running() { pid_alive "$(watchdog_pid)"; }
 

@@ -242,12 +242,26 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
    3. It exports a snapshot on Heroku, and keeps that transaction open until
       the copy ends. Every `pg_dump` reads from this snapshot, so the copy is
       one point in time.
-   4. It copies `COPY_JOBS` tables at a time (default 4, or `--jobs N`),
+   4. It runs `COPY_JOBS` copies at a time (default 4, or `--jobs N`),
       largest first. For each table, `pg_dump --data-only` is piped into
       `pg_restore` on Render, in one transaction. Nothing is written to the
       sandbox's disk. Load schema deferred the indexes, so Render maintains
       only the primary keys and the unique indexes that foreign keys and
       Bucardo need while the rows load.
+      A table larger than a chunk is copied in chunks instead: ranges of its
+      blocks, each read from the same snapshot with
+      `COPY (SELECT ... WHERE ctid >= ... AND ctid < ...)` and piped into
+      `COPY ... FROM STDIN` on Render in one transaction. The chunks go in
+      the same queue as the tables, so several jobs can copy one large
+      table at once. Without chunks, a table that holds most of the data
+      would keep one job busy long after the others have finished. A chunk
+      uses one connection on each side, as a table does, so splitting adds
+      no connections. Raising `COPY_JOBS` does.
+      `COPY_CHUNK_MB` sets the chunk size. The default, `auto`, is the
+      tables' total size divided by 8 × `COPY_JOBS`, between 1 GB and
+      32 GB. `0` copies every table whole. Chunks need Heroku on Postgres
+      14 or later, which can read a range of blocks without scanning the
+      whole table. Preflight shows what Copy data will split.
       The job log names the `pg_dump` and `pg_restore` versions and each
       table's command, and shows `pg_restore --verbose` output as
       `pg_restore[<table>]: ...`. Every `COPY_PROGRESS_SECONDS` (default

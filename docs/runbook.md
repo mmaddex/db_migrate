@@ -181,12 +181,17 @@ remove the key (**Remove replication keys**) and add it again.
 2. **Load schema**, then **Copy data**. Copy data does three things:
    - It puts Bucardo's triggers on every table on Heroku. From then on,
      Heroku records each change for Bucardo.
-   - It copies every table with `pg_dump` piped into `pg_restore`, 4 tables
+   - It copies every table with `pg_dump` piped into `pg_restore`, 4 copies
      at a time and largest first (`COPY_JOBS`), from one snapshot taken
-     after the triggers went on. The job log shows each table's command,
-     `pg_restore`'s own lines, and every 30 seconds
-     (`COPY_PROGRESS_SECONDS`) the rows loaded so far per table, so a copy
-     that takes hours shows it's moving.
+     after the triggers went on. It copies a table larger than a chunk in
+     chunks, ranges of its blocks, so several jobs can copy it at once.
+     The default chunk size, `COPY_CHUNK_MB=auto`, is the tables' total
+     size divided by 8 × `COPY_JOBS`, between 1 GB and 32 GB. Preflight
+     and the job log's `copy plan:` line show what is split. The job log
+     shows each table's or chunk's command, `pg_restore`'s own lines, and
+     every 30 seconds (`COPY_PROGRESS_SECONDS`) the rows loaded so far per
+     table, with chunks done for a table copied in chunks, so a copy that
+     takes hours shows it's moving.
    - It starts Bucardo, which replays the changes made during the copy and
      then keeps replicating.
 
@@ -459,8 +464,9 @@ are in `sandbox/`.
 - **Copy data stopped with `Copy data needs 3 of them`, or failed with
   `too many connections for role`.** Heroku limits connections per database
   user, and your app, pg-migrate and Bucardo usually share that user. Copy
-  data needs one connection for its snapshot, one per table it copies at
-  once (`COPY_JOBS`, default 4) and one for Status, and Bucardo needs
+  data needs one connection for its snapshot, one per table or chunk it
+  copies at once (`COPY_JOBS`, default 4; splitting a table into chunks
+  doesn't add any) and one for Status, and Bucardo needs
   several of its own while it runs. Before it changes anything, Copy data
   logs the limit and who holds the connections, by application name. With
   too few free it copies fewer tables at once; with none it stops. A table

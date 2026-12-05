@@ -625,7 +625,7 @@ function stepModel(v) {
     { key: 'copy_data', title: 'Copy data', done: !!mk['copy.done'] && !!mk['sync.started'] && phase && !['copying'].includes(phase),
       desc: phase === 'copying' ? `Copy in progress: ${esc(s.phase_detail || '')}`
         : mk['copy.done'] && !mk['sync.started'] ? 'The data is copied, but the sync didn\'t start. Run this again: it skips the copy and starts the sync.'
-          : 'Puts Bucardo\'s triggers on Heroku, copies every table with pg_dump and pg_restore, then starts Bucardo to replay what changed during the copy.',
+          : 'Puts Bucardo\'s triggers on Heroku, copies every table with pg_dump and pg_restore (a large table in chunks that several jobs copy at once), then starts Bucardo to replay what changed during the copy.',
       enabled: running && !!mk['schema.done'] && !mk['sync.started'] && !mk['cutover.done'] },
     // Not done while indexes are left invalid, so it can run again and rebuild them.
     { key: 'build_indexes', title: 'Build indexes', done: !!mk['indexes.done'] && !invalidLeft,

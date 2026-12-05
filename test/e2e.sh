@@ -427,6 +427,10 @@ pass "no custom SRID warning once Render has it"
 want_dump=$(( TARGET_PG_MAJOR > SOURCE_PG_MAJOR ? TARGET_PG_MAJOR : SOURCE_PG_MAJOR ))
 grep -q "INFO:    schema.sh and copy_data.sh will use pg_dump and pg_restore $want_dump\$" <<<"$out" || { echo "$out"; fail "expected pg_dump $want_dump"; }
 pass "picked pg_dump $want_dump"
+# The seed is small: no table is larger than the smallest automatic chunk.
+grep -qE 'INFO: +Copy data with COPY_JOBS=4: [0-9]+ table\(s\), .*; the largest, public\.[a-z_]+, is .*\. No table is larger than a chunk \(1024 MB, COPY_CHUNK_MB=auto\), so none is split; 4 job\(s\) copy [0-9]+ item\(s\), largest first$' <<<"$out" \
+  || { echo "$out"; fail "expected preflight to show Copy data's plan"; }
+pass "preflight shows the copy plan: $(grep -o 'Copy data with COPY_JOBS=.*' <<<"$out")"
 mig cat /var/lib/migrate/artifacts/preflight.json | jq -e '.status == "pass"' >/dev/null || fail "preflight.json status"
 if [ "$E2E_SUPERUSER" = yes ]; then
   grep -q 'INFO:.*steps log in to Render as migration_super_user.*cutover gives everything they create to migrator' <<<"$out" \
@@ -498,12 +502,14 @@ if [ "$E2E_SUPERUSER" = yes ]; then
 fi
 
 # ---------------------------------------------------------- first sync run
-step "copy_data.sh with writes running, some locking tables in the opposite order to Bucardo; wait for the copy"
+step "copy_data.sh with writes running, some locking tables in the opposite order to Bucardo, tables over 1 MB in chunks; wait for the copy"
 start_writer
 start_lock_order_writers
 sleep 2
 deadlocks_before="$(src_deadlocks)"
-mig /opt/migrate/copy_data.sh --jobs 3
+# Chunks of 1 MB: the seed's larger tables (orders, order_items, events) are
+# copied in ranges of their blocks while the writers insert into them.
+mig env COPY_CHUNK_MB=1 /opt/migrate/copy_data.sh --jobs 3
 stop_lock_order_writers
 [ "$(src_deadlocks)" = "$deadlocks_before" ] || fail "$(( $(src_deadlocks) - deadlocks_before )) deadlock(s) on the source during copy_data"
 mig grep -q 'Bucardo adds its triggers on Heroku one table at a time' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't have Bucardo validate one table at a time"
@@ -517,10 +523,28 @@ order="$(mig grep -o -e 'Bucardo is configured' -e 'snapshot [0-9A-Fa-f-]* expor
   -e 'Bucardo is running sync' /var/lib/migrate/logs/migrate.log \
   | sed -E 's/^snapshot [0-9A-Fa-f-]+ /snapshot /; s/^copied [0-9]+ .*/copied/' | uniq | paste -sd'|' -)"
 [ "$order" = "Bucardo is configured|snapshot exported on Heroku|copied|Bucardo is running sync" ] || fail "copy_data's steps ran in this order: $order"
-mig grep -q 'copied public.orders in' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't copy public.orders with pg_dump | pg_restore"
+mig grep -q 'copied public.orders in' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't copy public.orders"
 [ "$(mig psql -X -At -h /var/run/postgresql -U postgres -d bucardo -c "SELECT onetimecopy FROM bucardo.sync WHERE name = 'migrate_test'")" = 0 ] \
   || fail "the sync has onetimecopy on: Bucardo would copy the data itself"
-pass "triggers, then one snapshot, then pg_dump | pg_restore of each table, then Bucardo with onetimecopy=0"
+pass "triggers, then one snapshot, then the copy of each table, then Bucardo with onetimecopy=0"
+# The tables copied in chunks, each chunk a range of blocks read from the
+# snapshot, the last with no end; the small tables with pg_dump | pg_restore.
+copy_log="$(mig cat /var/lib/migrate/logs/migrate.log)"
+grep -qE 'copy plan: [0-9]+ table\(s\), .*; the largest, [a-z_.]+, is .*\. [0-9]+ table\(s\) larger than a chunk \(1024 kB, COPY_CHUNK_MB=1\) are split into [0-9]+ chunks; 3 job\(s\) copy [0-9]+ item\(s\), largest first' <<<"$copy_log" \
+  || { grep 'copy plan' <<<"$copy_log"; fail "copy_data didn't log its plan with tables split into chunks"; }
+split_tables="$(grep -oE 'copied public\.[a-z_]+ in [0-9]+s, in [0-9]+ chunks' <<<"$copy_log" | cut -d' ' -f2 | sort -u)"
+[ -n "$split_tables" ] || fail "copy_data copied no table in chunks with COPY_CHUNK_MB=1"
+for t in $split_tables; do
+  parts="$(grep -oE "copied ${t//./\\.} in [0-9]+s, in [0-9]+ chunks" <<<"$copy_log" | grep -oE '[0-9]+ chunks' | cut -d' ' -f1)"
+  for want in "copying ${t//./\\.}, chunk 1 of $parts \\(blocks 0 to [0-9]+\\): COPY \\(SELECT \\.\\.\\. FROM ONLY ${t//./\\.} WHERE ctid >= '\\(0,0\\)'::tid AND ctid < '\\([0-9]+,0\\)'::tid\\) TO STDOUT from snapshot [0-9A-F-]+ \\| COPY ${t//./\\.} FROM STDIN" \
+              "copying ${t//./\\.}, chunk $parts of $parts \\(blocks [0-9]+ and up\\)" \
+              "copied ${t//./\\.}, chunk $parts of $parts in [0-9]+s"; do
+    grep -qE -- "$want" <<<"$copy_log" || { grep -F "$t" <<<"$copy_log" | tail -20; fail "copy_data's log lacks: $want"; }
+  done
+  grep -q "pg_restore\[$t\]" <<<"$copy_log" && fail "copy_data copied $t with pg_restore as well as in chunks"
+done
+grep -q 'copied public\.customer_tags in [0-9]*s ([0-9]* of [0-9]* tables)' <<<"$copy_log" || fail "copy_data didn't copy the small table public.customer_tags whole"
+pass "copied in chunks: $(printf '%s ' $split_tables)and the rest whole: $(grep -o 'copy plan: .*' <<<"$copy_log" | head -n1)"
 mig grep -q 'Bucardo already installed' /var/lib/migrate/logs/migrate.log || fail "the image's control database has no Bucardo"
 ! mig grep -q 'installing Bucardo' /var/lib/migrate/logs/migrate.log || fail "start_sync installed Bucardo, which the image already has"
 pass "Bucardo came installed with the image"
@@ -540,6 +564,24 @@ wait_replicated() { # wait_replicated EXTERNAL_REF TIMEOUT_S
   done
   return 1
 }
+
+step "the tables copied in chunks match Heroku once Bucardo has replayed the writes made during the copy"
+# The chunks hold the rows of the snapshot, Bucardo the rest: with the
+# writers stopped and a last change replicated, each table is the same on
+# both sides. The final check compares every table after the second copy.
+stop_writer
+src -c "INSERT INTO public.customers (email, external_ref, name) VALUES ('chunks@example.com', 'cus_after_chunks', 'After chunks')"
+wait_replicated cus_after_chunks 120 || fail "Bucardo didn't replicate a change made after the copy in chunks"
+for t in $split_tables; do
+  q="SELECT count(*) || ':' || coalesce(md5(string_agg(x::text, '|' ORDER BY x::text)), '') FROM $t x"
+  for i in $(seq 1 30); do
+    a="$(src -c "$q")"; b="$(dst -c "$q")"
+    [ "$a" != "$b" ] || break
+    sleep 1
+  done
+  [ "$a" = "$b" ] || fail "$t, copied in chunks, differs: heroku=$a render=$b"
+  pass "$t ${a%%:*} rows, identical"
+done
 
 step "an update or delete on Heroku of a row without a replication key: status reports it"
 mig grep -q 'insert-only tables: public.page_views\.' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't watch page_views's old rows"

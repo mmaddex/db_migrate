@@ -105,6 +105,11 @@ umask 022
 # Each one is a COPY on both databases: keep it at or below the CPUs of the
 # smaller of the two plans.
 : "${COPY_JOBS:=4}"
+# copy_data.sh copies a table larger than this many MB in chunks, ranges of
+# its blocks that more than one job can copy at once (see copy_plan in
+# lib.sh). auto: the tables' total size / (8 x jobs), between 1 GB and 32 GB.
+# 0: copy every table as one stream.
+: "${COPY_CHUNK_MB:=auto}"
 # copy_data.sh logs each table's progress this often while tables load.
 : "${COPY_PROGRESS_SECONDS:=30}"
 # How many times copy_data.sh tries a table again when a connection is
@@ -126,7 +131,7 @@ umask 022
 # only from this percentage of the database's size (a number, 0 = always).
 : "${KEYS_DISK_WARN_PERCENT:=5}"
 export SYNC_NAME SCHEMAS PGCONNECT_TIMEOUT PGAPPNAME WATCHDOG_INTERVAL \
-  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM COPY_JOBS COPY_PROGRESS_SECONDS COPY_RETRIES COPY_RETRY_SECONDS INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
+  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM COPY_JOBS COPY_CHUNK_MB COPY_PROGRESS_SECONDS COPY_RETRIES COPY_RETRY_SECONDS INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
   STATUS_EXACT_COUNT_MB KEYS_DISK_WARN_PERCENT
 
 # Locale for tools; C.UTF-8 always exists in Debian.

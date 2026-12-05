@@ -403,6 +403,60 @@ EOF
   exit $fails
 ) || fails=$((fails + $?))
 
+# copy_plan: which tables Copy data splits into chunks, and the block ranges.
+(
+  fails=0
+  export WORK_DIR="$T/plan" SECRETS_DIR="$T/secrets"
+  # shellcheck source=sandbox/env.sh
+  . "$ROOT/sandbox/env.sh"
+  G=$((1024 * 1024 * 1024))
+  row() { printf '%s\t%s\t%s\n' "$1" $(($2 / 8192)) "$2"; } # NAME BYTES (heap blocks of 8 kB)
+  big="$(row public.events $((300 * G)); row public.users $((20 * G)); row public.tiny 8192)"
+
+  check "chunk: auto aims at 8 items per job" $((10 * G)) "$(copy_chunk_bytes $((320 * G)) 4 auto)"
+  check "chunk: auto is at least 1 GB" "$G" "$(copy_chunk_bytes $((2 * G)) 4 auto)"
+  check "chunk: auto is at most 32 GB" $((32 * G)) "$(copy_chunk_bytes $((5 * 1024 * G)) 4 auto)"
+  check "chunk: a number is MB" $((5 * 1024 * 1024)) "$(copy_chunk_bytes $((320 * G)) 4 5)"
+  for v in auto 0 64; do copy_chunk_mb_ok "$v" && r=ok || r=bad; check "COPY_CHUNK_MB=$v is accepted" ok "$r"; done
+  for v in '' 1.5 -1 big; do copy_chunk_mb_ok "$v" && r=ok || r=bad; check "COPY_CHUNK_MB='$v' is refused" bad "$r"; done
+
+  plan="$(copy_plan 4 auto 1 <<<"$big")"
+  check "auto: the dominant table is split into chunks of 10 GB" 30 "$(awk -F'\t' '$1 == "public.events"' <<<"$plan" | grep -c .)"
+  check "auto: a table larger than a chunk is split too" 2 "$(awk -F'\t' '$1 == "public.users"' <<<"$plan" | grep -c .)"
+  check "auto: a small table is one item" "public.tiny	1	1	-	-	8192	8192" "$(awk -F'\t' '$1 == "public.tiny"' <<<"$plan")"
+  check "ranges start at block 0 and follow each other" "0 1310720 1310720 2621440" \
+    "$(awk -F'\t' '$1 == "public.events" && $2 <= 2 { printf "%s%s %s", sep, $4, $5; sep = " " }' <<<"$plan")"
+  check "the last range has no end" "30	38010880	-" "$(awk -F'\t' -v OFS='\t' '$1 == "public.events" && $2 == 30 { print $3, $4, $5 }' <<<"$plan")"
+  check "largest first: chunks of 10 GB before tiny" "public.tiny" "$(tail -n1 <<<"$plan" | cut -f1)"
+  check "largest first: the first item is a 10 GB chunk" $((10 * G)) "$(head -n1 <<<"$plan" | cut -f6)"
+  check "COPY_CHUNK_MB=0: nothing is split" 3 "$(copy_plan 4 0 1 <<<"$big" | grep -c .)"
+  check "Heroku older than 14: nothing is split" 3 "$(copy_plan 4 auto 0 <<<"$big" | grep -c .)"
+  check "COPY_CHUNK_MB=102400: chunks of 100 GB" 3 "$(copy_plan 4 102400 1 <<<"$big" | awk -F'\t' '$1 == "public.events"' | grep -c .)"
+  check "a table of one block isn't split" 1 "$(printf 'public.one\t1\t%s\n' $((5 * G)) | copy_plan 4 1 1 | grep -c .)"
+  check "no more chunks than blocks" 3 "$(printf 'public.toast\t3\t%s\n' $((5 * G)) | copy_plan 4 1024 1 | grep -c .)"
+  # Every block is in exactly one range, however the sizes divide: the first
+  # starts at 0, each starts where the one before ended, the last has no end.
+  for case in "1000 25" "997 7" "10 9" "3 2"; do
+    set -- $case
+    r="$(printf 'public.t\t%s\t%s\n' "$1" $(($2 * G)) | copy_plan 4 1024 1 | sort -t "$(printf '\t')" -k2,2n | awk -F'\t' '
+      NR == 1 && $4 != 0 { bad = 1 } NR > 1 && $4 != prev { bad = 1 } { prev = $5; n = NR; parts = $3 }
+      END { print ((bad || prev != "-" || n != parts) ? "gap or overlap" : "ok") }')"
+    check "ranges cover $1 blocks once ($2 GB, chunks of 1 GB)" ok "$r"
+  done
+  check "10 blocks of 9 GB: as many chunks as ranges of 2 blocks" 5 "$(printf 'public.t\t10\t%s\n' $((9 * G)) | copy_plan 4 1024 1 | grep -c .)"
+
+  summary="$(copy_plan 4 auto 1 <<<"$big" | copy_plan_summary 4 auto 1)"
+  check "summary: largest table and share" yes "$(grep -q 'the largest, public.events, is 300 GB (94%)' <<<"$summary" && echo yes || echo "$summary")"
+  check "summary: what is split" yes "$(grep -q '2 table(s) larger than a chunk (10 GB, COPY_CHUNK_MB=auto) are split into 32 chunks; 4 job(s) copy 33 item(s)' <<<"$summary" && echo yes || echo "$summary")"
+  summary="$(copy_plan 4 0 1 <<<"$big" | copy_plan_summary 4 0 1)"
+  check "summary: COPY_CHUNK_MB=0" yes "$(grep -q 'No table is split: COPY_CHUNK_MB is 0' <<<"$summary" && echo yes || echo "$summary")"
+  summary="$(copy_plan 4 auto 0 <<<"$big" | copy_plan_summary 4 auto 0)"
+  check "summary: Heroku older than 14" yes "$(grep -q 'older than Postgres 14' <<<"$summary" && echo yes || echo "$summary")"
+  summary="$(row public.a $((100 * 1024 * 1024)) | copy_plan 4 auto 1 | copy_plan_summary 4 auto 1)"
+  check "summary: nothing larger than a chunk" yes "$(grep -q 'No table is larger than a chunk (1024 MB, COPY_CHUNK_MB=auto), so none is split' <<<"$summary" && echo yes || echo "$summary")"
+  exit $fails
+) || fails=$((fails + $?))
+
 # runnable_sql: preflight's SQL for Run it for me. The expected hash is a
 # literal from Python's hashlib, not from the sha256sum the helper uses.
 (

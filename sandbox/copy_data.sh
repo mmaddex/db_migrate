@@ -2,7 +2,7 @@
 # Copy every migrated table from Heroku to Render with pg_dump and
 # pg_restore, then start replication (start_sync.sh).
 #
-#   copy_data.sh [--jobs N]     N tables at a time (default COPY_JOBS, 4)
+#   copy_data.sh [--jobs N]     N copies at a time (default COPY_JOBS, 4)
 #
 # In this order:
 #   1. start_sync.sh --configure-only configures Bucardo's sync and puts its
@@ -13,11 +13,12 @@
 #   3. A transaction on Heroku exports a snapshot, taken after step 1, and
 #      stays open until the copy ends. Every pg_dump reads from it, so the
 #      copy is one point in time.
-#   4. N tables at a time, largest first: pg_dump --data-only of one table,
-#      piped into pg_restore on Render in one transaction. Nothing is written
-#      to the sandbox's disk. Load schema deferred the indexes, so Render only
-#      maintains the primary keys and the unique indexes that foreign keys and
-#      Bucardo need while the rows load.
+#   4. N copies at a time, largest first: pg_dump --data-only of one table,
+#      piped into pg_restore on Render in one transaction. A table larger
+#      than a chunk is copied in chunks instead (see Large tables). Nothing
+#      is written to the sandbox's disk. Load schema deferred the indexes, so
+#      Render only maintains the primary keys and the unique indexes that
+#      foreign keys and Bucardo need while the rows load.
 #   5. start_sync.sh starts Bucardo with onetimecopy=0: it doesn't copy, it
 #      replays the changes recorded since step 1. A change made between steps
 #      1 and 3 is in the copy too. Bucardo replays a change by deleting the
@@ -54,6 +55,17 @@
 # is still empty. pg_restore copies in one transaction, so a failed one
 # leaves nothing behind.
 #
+# Large tables: one table is one stream, so a table that holds most of the
+# data would keep one job busy long after the others have finished. A table
+# larger than a chunk (COPY_CHUNK_MB, copy_plan in lib.sh) is copied as
+# ranges of its blocks on Heroku, each a separate item in the same queue:
+# COPY (SELECT ... FROM ONLY t WHERE ctid >= '(a,0)' AND ctid < '(b,0)') in a
+# transaction that imports the snapshot, piped into COPY t FROM STDIN on
+# Render in one transaction. The ranges cover every block from 0 up, the last
+# with no end, so every row in the snapshot is in exactly one chunk. The
+# table counts as copied once all its chunks are. A chunk uses one
+# connection on each side, like a table, so splitting adds none.
+#
 # Why not Bucardo's onetimecopy: it copies one table at a time through
 # Bucardo, and a copy that restarts (Bucardo or a database restarting
 # mid-copy) empties each table on Render with DELETE. The deleted rows' space
@@ -85,6 +97,7 @@ done
 case "$JOBS" in ''|*[!0-9]*|0) die "--jobs (COPY_JOBS) must be a whole number of at least 1, not '$JOBS'" ;; esac
 case "$COPY_RETRIES" in ''|*[!0-9]*) die "COPY_RETRIES must be a whole number, not '$COPY_RETRIES'" ;; esac
 case "$COPY_RETRY_SECONDS" in ''|*[!0-9]*) die "COPY_RETRY_SECONDS must be a whole number, not '$COPY_RETRY_SECONDS'" ;; esac
+copy_chunk_mb_ok "$COPY_CHUNK_MB" || die "COPY_CHUNK_MB must be auto, 0 or a whole number of MB, not '$COPY_CHUNK_MB'"
 
 has_state schema.done || die "schema.sh has not completed; load the schema first"
 if has_state cutover.done; then
@@ -204,18 +217,36 @@ SQL
   log "Heroku logs any update or delete of a row without a key in $(grep -c . <<<"$old_row_tables") insert-only table(s), and keeps them out of Bucardo's delta tables"
 fi
 
-# The tables to copy, largest first so the longest copies start first.
-# Partitioned tables hold no rows of their own; their partitions are copied.
-tables="$(psql_src -c "
-  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE $(migrated_tables_where) AND c.relkind = 'r'
-  ORDER BY pg_relation_size(c.oid) DESC, 1" </dev/null)" || die "could not list Heroku's tables"
-total="$(printf '%s\n' "$tables" | grep -c . || true)"
+# The items to copy (copy_plan in lib.sh): each table, or each chunk of a
+# table larger than a chunk, largest first so the longest copies start
+# first. Partitioned tables hold no rows of their own; their partitions are
+# copied.
+split_ok="$(copy_split_ok)" || die "could not read Heroku's Postgres version"
+sizes="$(copy_sizes)" || die "could not list Heroku's tables"
+total="$(printf '%s\n' "$sizes" | grep -c . || true)"
 [ "$total" -gt 0 ] || die "Heroku has no tables in $SCHEMAS to copy"
+plan="$(copy_plan "$JOBS" "$COPY_CHUNK_MB" "$split_ok" <<<"$sizes")"
 size="$(psql_src -c "
   SELECT pg_size_pretty(sum(pg_relation_size(c.oid))) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE $(migrated_tables_where) AND c.relkind = 'r'" </dev/null)" || size="?"
+# For chunks: each table's columns, as pg_dump copies them (in order, without
+# dropped or generated ones), and the session settings pg_dump and pg_restore
+# use, so the rows come out and go in as they would through those. Every
+# table has a line, its column list empty if it has none to copy.
+columns=""
+if awk -F'\t' '$3 > 1 { found = 1; exit } END { exit !found }' <<<"$plan"; then
+  columns="$(psql_src -c "
+    SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname),
+           coalesce((SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) FROM pg_attribute a
+                     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''), '')
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE $(migrated_tables_where) AND c.relkind = 'r'" </dev/null)" || die "could not list the columns of Heroku's tables"
+  src_encoding="$(psql_src -c "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()" </dev/null)" \
+    || die "could not read Heroku's database encoding"
+  common="-c client_encoding=$src_encoding -c DateStyle=ISO -c IntervalStyle=postgres -c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c row_security=off"
+  export COPY_SRC_OPTIONS="$common -c extra_float_digits=3"
+  export COPY_DST_OPTIONS="$common -c session_replication_role=replica"
+fi
 
 # -------------------------------------------------- 2. empty Render's tables
 dst_tables="$(list_tables psql_dst | paste -sd, -)"
@@ -238,6 +269,9 @@ finish() {
   rm -rf "$COPY_TMP"
 }
 trap finish EXIT
+printf '%s\n' "$plan" >"$COPY_TMP/plan"
+printf '%s\n' "$columns" >"$COPY_TMP/columns"
+mkdir "$COPY_TMP/chunks"
 
 # One psql session on Heroku, fed through a FIFO so its transaction stays
 # open while the copy runs. pg_dump can only take a snapshot while the
@@ -348,6 +382,111 @@ copy_errors() { # DIR
     sed 's/[[:space:]]*$//' | cut -c1-500
 }
 
+# Copies one chunk of a large table: the rows in a range of its blocks on
+# Heroku, read in a transaction that imports the snapshot, piped into COPY
+# FROM STDIN on Render. Render's side is one transaction that commits only
+# after Heroku's COPY has finished without an error: a COPY that ended early
+# would otherwise look like a complete one. The transaction's ID is printed
+# first, so that after a lost connection pg_xact_status says whether it
+# committed: then the chunk is done; if not, it's copied again, as a table
+# is (COPY_RETRIES). The chunk's rows can't be told apart from the table's
+# other rows on Render, so emptiness, which copy_table checks, says nothing.
+copy_chunk() { # TABLE PART PARTS FIRST_BLOCK END_BLOCK|-
+  local t="$1" part="$2" parts="$3" first="$4" end="$5" id d start st err line cols dst_cols where range
+  local attempt=1 tries=$((COPY_RETRIES + 1)) wait_s xid xst retry committed="" label f n tstart
+  [ ! -e "$COPY_TMP/stop" ] || return 0
+  label="$t, chunk $part of $parts"
+  id="$(printf '%s' "$t" | md5sum | cut -c1-16)"
+  d="$(mktemp -d "$COPY_TMP/c.XXXXXX")"
+  start=$(date +%s)
+  [ -e "$COPY_TMP/chunks/$id.start" ] || printf '%s\n' "$start" >"$COPY_TMP/chunks/$id.start"
+  line="$(awk -F'\t' -v t="$t" '$1 == t { print "+" $2; exit }' "$COPY_TMP/columns")"
+  if [ -z "$line" ]; then
+    : >"$COPY_TMP/stop"
+    warn "copying $label failed: Heroku listed no columns for $t"
+    printf '%s\t%s\n' "$t" "Heroku listed no columns for it" >>"$COPY_TMP/failed"
+    return 1
+  fi
+  cols="${line#+}"
+  dst_cols=""
+  [ -z "$cols" ] || dst_cols=" ($cols)"
+  where="ctid >= '($first,0)'::tid"
+  range="blocks $first and up"
+  if [ "$end" != - ]; then
+    where="$where AND ctid < '($end,0)'::tid"
+    range="blocks $first to $((end - 1))"
+  fi
+  log "copying $label ($range): COPY (SELECT ... FROM ONLY $t WHERE $where) TO STDOUT from snapshot $COPY_SNAPSHOT | COPY $t FROM STDIN in one transaction, with session_replication_role = replica"
+  while :; do
+    {
+      printf '%s\n' "BEGIN;" "SELECT pg_current_xact_id();" "COPY $t$dst_cols FROM STDIN;"
+      PGOPTIONS="$COPY_SRC_OPTIONS" psql_src -c "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY" \
+        -c "SET TRANSACTION SNAPSHOT '$COPY_SNAPSHOT'" \
+        -c "COPY (SELECT $cols FROM ONLY $t WHERE $where) TO STDOUT" </dev/null 2>"$d/dump.err" || exit $?
+      printf '%s\n' '\.' "COMMIT;"
+    } | PGOPTIONS="$COPY_DST_OPTIONS" psql_dst -f - >"$d/xid" 2>"$d/restore.err"
+    st="${PIPESTATUS[0]} ${PIPESTATUS[1]}"
+    [ "$st" != "0 0" ] || break
+    retry=""
+    if connection_error "$d/dump.err" "$d/restore.err"; then
+      err="$(copy_errors "$d")"
+      while [ "$attempt" -lt "$tries" ] && [ ! -e "$COPY_TMP/stop" ]; do
+        wait_s=$(( attempt * COPY_RETRY_SECONDS ))
+        warn "copying $label failed on a connection (attempt $attempt of $tries): ${err:-no error message}. Trying again in ${wait_s}s"
+        sleep "$wait_s"
+        attempt=$((attempt + 1))
+        # No ID: Render's transaction never got as far as the COPY.
+        xid="$(head -n1 "$d/xid" 2>/dev/null | tr -dc '0-9')"
+        [ -n "$xid" ] || { retry=1; break; }
+        xst="$(psql_dst -c "SET statement_timeout = '60s'" -c "SELECT pg_xact_status('$xid'::xid8)" </dev/null 2>"$d/check.err")" || xst=""
+        case "$xst" in
+          aborted) retry=1; break ;;
+          committed) committed=1; break ;;
+          "in progress") err="Render's transaction $xid, which copies this chunk, is still open" ;;
+          *) err="could not check whether Render committed transaction $xid, which copies this chunk: $(redact <"$d/check.err" | grep -v '^[[:space:]]*$' | tail -n1)" ;;
+        esac
+      done
+    fi
+    if [ -n "$committed" ]; then
+      log "Render committed $label (transaction $xid) before the connection was lost, so it isn't copied again"
+      break
+    fi
+    if [ -z "$retry" ]; then
+      : >"$COPY_TMP/stop"
+      sed "s|^|heroku[$label]: |" "$d/dump.err" | redact >&2
+      sed "s|^|render[$label]: |" "$d/restore.err" | redact >&2
+      err="$(copy_errors "$d")"
+      warn "copying $label failed after $(( $(date +%s) - start ))s$([ "$attempt" = 1 ] || printf ' and %s attempts' "$attempt") (Heroku's psql exit ${st% *}, Render's psql exit ${st#* }): ${err:-no error message}"
+      printf '%s\t%s\n' "$t" "chunk $part of $parts: ${err:-no error message}" >>"$COPY_TMP/failed"
+      return 1
+    fi
+    log "copying $label again (attempt $attempt of $tries)"
+  done
+  # Done. The table is copied once all its chunks are; mkdir lets only one
+  # of the chunks that finish last count it.
+  : >"$COPY_TMP/chunks/$id.$part"
+  f=("$COPY_TMP/chunks/$id".[0-9]*)
+  n=${#f[@]}
+  log "copied $label in $(( $(date +%s) - start ))s ($n of $parts chunks of $t)"
+  if [ "$n" -ge "$parts" ] && mkdir "$COPY_TMP/chunks/$id.done" 2>/dev/null; then
+    tstart="$(cat "$COPY_TMP/chunks/$id.start" 2>/dev/null || echo "$start")"
+    printf '%s\n' "$t" >>"$COPY_COPIED"
+    log "copied $t in $(( $(date +%s) - tstart ))s, in $parts chunks ($(grep -c . "$COPY_COPIED") of $(cat "$COPY_TOTAL") tables)"
+  fi
+  return 0
+}
+
+# One line of the plan (copy_plan in lib.sh): a whole table or one chunk.
+copy_item() { # "TABLE<TAB>PART<TAB>PARTS<TAB>FIRST<TAB>END"
+  local t part parts first end
+  IFS=$'\t' read -r t part parts first end <<<"$1"
+  if [ "$parts" = 1 ]; then
+    copy_table "$t"
+  else
+    copy_chunk "$t" "$part" "$parts" "$first" "$end"
+  fi
+}
+
 # Each table's rows (Heroku's estimate, -1 if never analyzed) and size, for
 # the log and the progress lines.
 psql_src -c "
@@ -356,14 +495,18 @@ psql_src -c "
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE $(migrated_tables_where) AND c.relkind = 'r'" </dev/null >"$COPY_TMP/estimates" 2>/dev/null || : >"$COPY_TMP/estimates"
 
-# Every COPY_PROGRESS_SECONDS while tables load: for each COPY pg_restore is
-# running on Render, the rows it has loaded (pg_stat_progress_copy, Postgres
-# 14 and later) against Heroku's estimate, then how many tables are done.
+# Every COPY_PROGRESS_SECONDS while tables load: for each table loading on
+# Render, the rows loaded so far (pg_stat_progress_copy, Postgres 14 and
+# later): for a whole table against Heroku's estimate, for a table copied in
+# chunks the rows of the chunks loading now, with how many chunks are done.
+# Then how many tables (and chunks) are done.
 # It runs without the migration lock's descriptor (9) and the snapshot's (8),
 # and its sleep ends with it: a leftover child holding either would keep the
 # lock, or the snapshot's transaction, after this script ends.
 copy_progress() {
-  local rows t n b est pct nap=""
+  local rows t n b k est pct parts id f chunks_line nap=""
+  local chunks_total
+  chunks_total="$(awk -F'\t' '$3 > 1 { n++ } END { print n + 0 }' "$COPY_TMP/plan")"
   trap 'if [ -n "$nap" ]; then kill "$nap" 2>/dev/null; fi; exit 0' TERM
   while :; do
     sleep "$COPY_PROGRESS_SECONDS" &
@@ -371,29 +514,45 @@ copy_progress() {
     wait "$nap" || exit 0
     nap=""
     rows="$(psql_dst -c "
-      SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), p.tuples_processed, pg_size_pretty(p.bytes_processed)
+      SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), sum(p.tuples_processed),
+             pg_size_pretty(sum(p.bytes_processed)), count(*)
       FROM pg_stat_progress_copy p JOIN pg_class c ON c.oid = p.relid JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE p.command = 'COPY FROM' AND p.datname = current_database() ORDER BY 1" </dev/null 2>/dev/null)" || rows=""
-    while IFS=$'\t' read -r t n b; do
+      WHERE p.command = 'COPY FROM' AND p.datname = current_database() GROUP BY 1 ORDER BY 1" </dev/null 2>/dev/null)" || rows=""
+    while IFS=$'\t' read -r t n b k; do
       [ -n "$t" ] || continue
+      parts="$(awk -F'\t' -v t="$t" '$1 == t { print $3; exit }' "$COPY_TMP/plan")"
+      if [ "${parts:-1}" -gt 1 ]; then
+        id="$(printf '%s' "$t" | md5sum | cut -c1-16)"
+        f=("$COPY_TMP/chunks/$id".[0-9]*)
+        [ -e "${f[0]}" ] || f=()
+        log "progress: $t: ${#f[@]} of $parts chunk(s) copied; the $k loading now have loaded $n row(s), $b, on Render"
+        continue
+      fi
       est="$(awk -F'\t' -v t="$t" '$1 == t { print $2; exit }' "$COPY_TMP/estimates")"
       pct=""
       if [ "${est:--1}" -gt 0 ]; then pct=" of ~$est ($(( n * 100 / est ))%)"; fi
       log "progress: $t: pg_restore has loaded $n row(s)$pct, $b, on Render"
     done <<<"$rows"
-    log "progress: $(grep -c . "$COPY_COPIED") of $total table(s) copied, $(( $(date +%s) - started ))s since the copy began"
+    chunks_line=""
+    if [ "$chunks_total" -gt 0 ]; then
+      f=("$COPY_TMP/chunks/"*.[0-9]*)
+      [ -e "${f[0]}" ] || f=()
+      chunks_line=" (${#f[@]} of $chunks_total chunks)"
+    fi
+    log "progress: $(grep -c . "$COPY_COPIED") of $total table(s) copied$chunks_line, $(( $(date +%s) - started ))s since the copy began"
   done
 }
 
 log "copying $total table(s) ($size on Heroku) with $JOBS parallel job(s), largest first, using $("$PG_DUMP" --version) and $("$PG_RESTORE" --version)"
+log "copy plan: $(copy_plan_summary "$JOBS" "$COPY_CHUNK_MB" "$split_ok" <"$COPY_TMP/plan")"
 started=$(date +%s)
 copy_progress 8>&- 9>&- &
 progress_pid=$!
 export COPY_SNAPSHOT="$snapshot" COPY_TMP PG_DUMP PG_RESTORE SRC_SERVICE DST_SERVICE PGSERVICEFILE COPY_TOTAL COPY_COPIED \
   COPY_RETRIES COPY_RETRY_SECONDS
-export -f copy_table copy_errors connection_error psql_dst _psql log warn _log_line ts redact
-printf '%s\n' "$tables" | grep . | tr '\n' '\0' |
-  xargs -0 -r -P "$JOBS" -I{} bash -c 'copy_table "$1"' copy_data {} 8>&- || true
+export -f copy_item copy_table copy_chunk copy_errors connection_error psql_src psql_dst _psql log warn _log_line ts redact
+cut -f1-5 "$COPY_TMP/plan" | grep . | tr '\n' '\0' |
+  xargs -0 -r -n 1 -P "$JOBS" bash -c 'copy_item "$1"' copy_data 8>&- || true
 kill "$progress_pid" 2>/dev/null || true
 wait "$progress_pid" 2>/dev/null || true
 
@@ -406,8 +565,8 @@ wait "$snap_pid" 2>/dev/null || warn "the snapshot's session on Heroku ended wit
 snap_pid=""
 
 if [ -s "$COPY_TMP/failed" ]; then
-  failed="$(cut -f1 "$COPY_TMP/failed" | paste -sd' ' -)"
-  die "$(grep -c . "$COPY_TMP/failed") table(s) failed to copy: $failed (errors above). Tables not yet started were skipped. Run copy_data.sh again once that's fixed: it empties Render's tables and copies them all again"
+  failed="$(cut -f1 "$COPY_TMP/failed" | sort -u | paste -sd' ' -)"
+  die "$(cut -f1 "$COPY_TMP/failed" | sort -u | grep -c .) table(s) failed to copy: $failed (errors above). Tables and chunks not yet started were skipped. Run copy_data.sh again once that's fixed: it empties Render's tables and copies them all again"
 fi
 copied="$(grep -c . "$COPY_COPIED" || true)"
 [ "$copied" -eq "$total" ] || die "copied $copied of $total table(s), with no error reported. Run copy_data.sh again"

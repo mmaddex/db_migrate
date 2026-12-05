@@ -438,5 +438,27 @@ EOF
 ntables="$(list_tables psql_src | grep -c . || true)"
 info "$ntables table(s) in $SCHEMAS will be replicated"
 
+# What Copy data will copy as one stream and what in chunks (copy_plan in
+# lib.sh), for COPY_JOBS jobs. Copy data runs fewer if Heroku's connections
+# are short, and works the plan out again when it starts.
+if ! copy_chunk_mb_ok "$COPY_CHUNK_MB"; then
+  blocker "COPY_CHUNK_MB must be auto, 0 or a whole number of MB, not '$COPY_CHUNK_MB'"
+elif split_ok="$(copy_split_ok)" && sizes="$(copy_sizes)" && [ -n "$sizes" ]; then
+  plan="$(copy_plan "$COPY_JOBS" "$COPY_CHUNK_MB" "$split_ok" <<<"$sizes")"
+  info "Copy data with COPY_JOBS=$COPY_JOBS: $(copy_plan_summary "$COPY_JOBS" "$COPY_CHUNK_MB" "$split_ok" <<<"$plan")"
+  # The largest table: its share of the data, size, and how many items.
+  big_t="" big_share=0 big_bytes=0 big_parts=1
+  IFS=$'\t' read -r big_t big_share big_bytes big_parts <<<"$(awk -F'\t' '
+    $2 == 1 { tot += $7; if ($7 > max) { max = $7; t = $1; p = $3 } }
+    END { if (tot > 0) printf "%s\t%.0f\t%.0f\t%d\n", t, max * 100 / tot, max, p }' <<<"$plan")" || true
+  if [ -n "$big_t" ] && [ "$big_parts" = 1 ] && [ "$big_share" -gt 50 ] && [ "$big_bytes" -ge $((1024 * 1024 * 1024)) ]; then
+    if [ "$split_ok" != 1 ]; then why="Heroku is older than Postgres 14, so Copy data can't read part of a table without scanning all of it"
+    else why="COPY_CHUNK_MB is $COPY_CHUNK_MB"; fi
+    warning "$big_t holds ${big_share}% of the data and is copied as one stream ($why), so how long Copy data takes depends mostly on that one table"
+  fi
+else
+  warning "could not work out which tables Copy data will copy in chunks"
+fi
+
 FINISHED=1
 finish
