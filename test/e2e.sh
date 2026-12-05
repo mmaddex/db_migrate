@@ -641,7 +641,7 @@ wait_job_log() { # wait_job_log REGEX SECONDS
 wait_job_log '^pg_restore\[public\.orders\]: processing data for table "public\.orders"' 300 \
   || { mig /opt/migrate/job.sh tail copy_data.sh 30; fail "the rerun never loaded public.orders"; }
 admin_src -c "ALTER ROLE app CONNECTION LIMIT 1"
-if ! wait_job_log 'copying public\.[a-z_]+ failed on a connection \(attempt 1 of 6\): .*too many connections for role "app"\. Trying again in 2s' 120; then
+if ! wait_job_log 'copying [a-z_]+\.[a-z_]+ failed on a connection \(attempt 1 of 6\): .*too many connections for role "app"\. Trying again in 2s' 120; then
   admin_src -c "ALTER ROLE app CONNECTION LIMIT -1"
   mig /opt/migrate/job.sh tail copy_data.sh 30; fail "copy_data didn't try again a table whose connection Heroku refused"
 fi
@@ -650,7 +650,7 @@ set +e; mig /opt/migrate/job.sh wait copy_data.sh 600; rc=$?; set -e
 copy_log="$(mig /opt/migrate/job.sh log copy_data.sh 0)"
 admin_dst -c "ALTER TABLE public.orders DROP CONSTRAINT e2e_slow" -c "DROP FUNCTION public.e2e_slow_row()"
 [ $rc = 0 ] || { printf '%s\n' "$copy_log" | tail -40; fail "the rerun of copy_data.sh failed"; }
-retried="$(grep -oE -m1 'copying public\.[a-z_]+ failed on a connection' <<<"$copy_log" | cut -d' ' -f2)"
+retried="$(grep -oE -m1 'copying [a-z_]+\.[a-z_]+ failed on a connection' <<<"$copy_log" | cut -d' ' -f2)"
 for want in "copying ${retried//./\\.} again \\(attempt [2-6] of 6\\)" "copied ${retried//./\\.} in [0-9]+s"; do
   grep -qE -- "$want" <<<"$copy_log" || { printf '%s\n' "$copy_log" | grep -v '^[[:space:]]*$' | tail -40; fail "copy_data's job log lacks: $want"; }
 done

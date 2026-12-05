@@ -344,7 +344,8 @@ copy_errors() { # DIR
   local err
   err="$(cat "$1/restore.err" "$1/dump.err" | redact | grep -E 'error|ERROR|FATAL|DETAIL|HINT|CONTEXT|WARNING' ||
          cat "$1/restore.err" "$1/dump.err" | redact)"
-  printf '%s\n' "$err" | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' | cut -c1-500
+  printf '%s\n' "$err" | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' |
+    sed 's/[[:space:]]*$//' | cut -c1-500
 }
 
 # Each table's rows (Heroku's estimate, -1 if never analyzed) and size, for
