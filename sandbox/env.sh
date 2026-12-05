@@ -107,6 +107,12 @@ umask 022
 : "${COPY_JOBS:=4}"
 # copy_data.sh logs each table's progress this often while tables load.
 : "${COPY_PROGRESS_SECONDS:=30}"
+# How many times copy_data.sh tries a table again when a connection is
+# refused or lost (Heroku's "too many connections for role" while the app's
+# pool is at its peak), and the seconds it waits before the first retry. Each
+# wait is that much longer than the one before: 10, 20, 30, 40, 50 seconds.
+: "${COPY_RETRIES:=5}"
+: "${COPY_RETRY_SECONDS:=10}"
 # How long Build indexes waits, in seconds, for Render's database to answer
 # again when it stops answering mid-build (a restart or a failover).
 : "${INDEX_RENDER_WAIT:=900}"
@@ -120,7 +126,7 @@ umask 022
 # only from this percentage of the database's size (a number, 0 = always).
 : "${KEYS_DISK_WARN_PERCENT:=5}"
 export SYNC_NAME SCHEMAS PGCONNECT_TIMEOUT PGAPPNAME WATCHDOG_INTERVAL \
-  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM COPY_JOBS COPY_PROGRESS_SECONDS INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
+  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM COPY_JOBS COPY_PROGRESS_SECONDS COPY_RETRIES COPY_RETRY_SECONDS INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
   STATUS_EXACT_COUNT_MB KEYS_DISK_WARN_PERCENT
 
 # Locale for tools; C.UTF-8 always exists in Debian.

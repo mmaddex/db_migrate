@@ -677,6 +677,50 @@ databases_reachable() {
   psql_src -c 'SELECT 1' </dev/null >/dev/null 2>&1 && psql_dst -c 'SELECT 1' </dev/null >/dev/null 2>&1
 }
 
+# Heroku limits connections per database user (the role's CONNECTION LIMIT:
+# "too many connections for role"), and the app, these steps and Bucardo
+# usually log in as the same user. Prints one line:
+#   limit<TAB>role|server<TAB>sessions in use<TAB>who holds them
+# The limit is the role's, or, for a role without one or a superuser, the
+# server's max_connections less the slots it reserves; in use then counts
+# every user's sessions. Who holds them is "<application_name>: <count>
+# (<count> <state>, ...)" per application, most first. The session that asks
+# isn't counted. Another role's sessions show no state.
+src_connections() {
+  psql_src -c "SET statement_timeout = '15s'" -c "
+    WITH me AS (
+      SELECT r.oid, r.rolconnlimit >= 0 AND NOT r.rolsuper AS by_role,
+             CASE WHEN r.rolconnlimit >= 0 AND NOT r.rolsuper THEN r.rolconnlimit
+                  WHEN r.rolsuper THEN current_setting('max_connections')::int
+                  ELSE current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int
+                       - coalesce(nullif(current_setting('reserved_connections', true), ''), '0')::int
+             END AS lim
+      FROM pg_roles r WHERE r.rolname = current_user),
+    s AS (
+      SELECT coalesce(nullif(a.application_name, ''), 'no application_name') AS app, a.state
+      FROM pg_stat_activity a, me
+      WHERE a.pid <> pg_backend_pid()
+        AND coalesce(a.backend_type, CASE WHEN a.usesysid IS NULL THEN '' ELSE 'client backend' END) = 'client backend'
+        AND (a.usesysid = me.oid OR NOT me.by_role)),
+    per_state AS (SELECT app, state, count(*) AS n FROM s GROUP BY 1, 2),
+    per_app AS (
+      SELECT app, sum(n) AS n,
+             string_agg(n || ' ' || state, ', ' ORDER BY n DESC, state) FILTER (WHERE state IS NOT NULL) AS states
+      FROM per_state GROUP BY app)
+    SELECT me.lim, CASE WHEN me.by_role THEN 'role' ELSE 'server' END, (SELECT count(*) FROM s),
+           coalesce((SELECT string_agg(app || ': ' || n || coalesce(' (' || states || ')', ''), '; ' ORDER BY n DESC, app)
+                     FROM per_app), 'none')
+    FROM me" </dev/null
+}
+
+# Whether the error text in the files named is a connection that failed and
+# may work if tried again: refused while the user or the server is at its
+# connection limit, or while the server restarts, or lost on the way.
+# Not a wrong password or a missing database: trying again doesn't help.
+connection_error() { # FILE...
+  cat "$@" 2>/dev/null | grep -qiE 'too many connections|too many clients|remaining connection slots are reserved|server closed the connection unexpectedly|could not receive data from server|could not send data to server|SSL SYSCALL error|SSL connection has been closed unexpectedly|terminating connection due to administrator command|the database system is (starting up|shutting down|in recovery mode|not yet accepting connections)|Connection refused|Connection timed out|Connection reset by peer|timeout expired|could not translate host name|Network is unreachable|no connection to the server'
+}
+
 watchdog_pid() { [ -r "$STATE_DIR/watchdog.pid" ] && tr -dc '0-9' <"$STATE_DIR/watchdog.pid"; }
 watchdog_running() { pid_alive "$(watchdog_pid)"; }
 

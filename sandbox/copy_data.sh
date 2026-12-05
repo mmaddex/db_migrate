@@ -42,6 +42,18 @@
 # The triggers, their functions and the log are in the bucardo schema, so
 # Clean up Heroku removes them with Bucardo's.
 #
+# Connections: Heroku limits connections per database user, and the app
+# usually logs in as the same user as these steps and Bucardo. The copy
+# holds one connection on Heroku for its snapshot and one per job, and
+# Status takes one now and then. So before step 1 it counts the user's free
+# connections (src_connections in lib.sh), runs fewer jobs if they don't fit,
+# and stops before anything changes if not even one does. The app's use goes
+# up and down, so a table whose connection is refused or lost anyway
+# ("too many connections for role") is tried again, COPY_RETRIES times,
+# waiting COPY_RETRY_SECONDS longer each time, once Render confirms the table
+# is still empty. pg_restore copies in one transaction, so a failed one
+# leaves nothing behind. The snapshot's session is retried the same way.
+#
 # Why not Bucardo's onetimecopy: it copies one table at a time through
 # Bucardo, and a copy that restarts (Bucardo or a database restarting
 # mid-copy) empties each table on Render with DELETE. The deleted rows' space
@@ -71,6 +83,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$JOBS" in ''|*[!0-9]*|0) die "--jobs (COPY_JOBS) must be a whole number of at least 1, not '$JOBS'" ;; esac
+case "$COPY_RETRIES" in ''|*[!0-9]*) die "COPY_RETRIES must be a whole number, not '$COPY_RETRIES'" ;; esac
+case "$COPY_RETRY_SECONDS" in ''|*[!0-9]*) die "COPY_RETRY_SECONDS must be a whole number, not '$COPY_RETRY_SECONDS'" ;; esac
 
 has_state schema.done || die "schema.sh has not completed; load the schema first"
 if has_state cutover.done; then
@@ -90,6 +104,39 @@ if has_state sync.started || bucardo_running; then
   die "Bucardo is already replicating into Render, so the copy can't start over under it. Run reset_target.sh --confirm, then copy_data.sh again"
 fi
 use_client_tools
+
+# ------------------------------------------------------ 0. connection room
+# One connection for the snapshot, one per job, and one for Status, which
+# the app runs every 30 seconds. A count short of that is taken again twice,
+# 10 seconds apart, in case the app gives back idle connections meanwhile.
+for attempt in 1 2 3; do
+  if ! conn="$(src_connections 2>&1)"; then
+    warn "could not count the connections on Heroku, so the copy runs $JOBS job(s) without checking there's room: $(printf '%s' "$conn" | redact | grep -v '^[[:space:]]*$' | tail -n1)"
+    conn=""
+    break
+  fi
+  IFS=$'\t' read -r conn_limit conn_source conn_used conn_who <<<"$conn"
+  case "$conn_limit$conn_used" in ''|*[!0-9]*) warn "could not read the connections on Heroku ('$conn'), so the copy runs $JOBS job(s) without checking there's room"; conn=""; break ;; esac
+  fit=$(( conn_limit - conn_used - 2 ))
+  [ "$fit" -lt "$JOBS" ] && [ "$attempt" -lt 3 ] || break
+  sleep 10
+done
+if [ -n "$conn" ]; then
+  if [ "$conn_source" = role ]; then
+    allows="Heroku allows $conn_limit connections for the user in HEROKU_DATABASE_URL"
+  else
+    allows="Heroku's server allows $conn_limit connections (max_connections less its reserved ones)"
+  fi
+  held="$conn_used are in use (${conn_who})"
+  if [ "$fit" -lt 1 ]; then
+    die "$allows, and $held. Copy data needs 3 of them: one for its snapshot, one to copy a table and one for Status. Free some, for example by lowering your app's pool size or scaling down a process that holds idle connections, then run Copy data again"
+  elif [ "$fit" -lt "$JOBS" ]; then
+    warn "$allows, and $held. Copying $fit table(s) at a time instead of $JOBS, so the copy (one connection for its snapshot and one per table) and Status fit in the rest"
+    JOBS="$fit"
+  else
+    log "$allows, and $held: room for the copy's $((JOBS + 1)) (one for its snapshot and one per table) and Status"
+  fi
+fi
 
 # ------------------------------------------------------------- 1. triggers
 log "configuring Bucardo and putting its triggers on Heroku before the copy, so Heroku records every change made from now on"
@@ -196,28 +243,43 @@ trap finish EXIT
 # open while the copy runs. pg_dump can only take a snapshot while the
 # transaction that exported it is open.
 mkfifo "$COPY_TMP/snapshot.sql"
-psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
-snap_pid=$!
-exec 8>"$COPY_TMP/snapshot.sql"
-# The snapshot's transaction list goes first, in the same transaction: under
-# REPEATABLE READ both statements see the same snapshot, and once the ID is
-# there, the list is too.
-printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
-  "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
-  "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
-  "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8
-snapshot=""
-for _ in $(seq 1 120); do
-  if [ -s "$COPY_TMP/snapshot.id" ]; then
-    snapshot="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.id")"
-    [ -z "$snapshot" ] || break
+attempt=1
+while :; do
+  rm -f "$COPY_TMP/snapshot.id" "$COPY_TMP/snapshot.xids"
+  psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
+  snap_pid=$!
+  exec 8>"$COPY_TMP/snapshot.sql"
+  # The snapshot's transaction list goes first, in the same transaction: under
+  # REPEATABLE READ both statements see the same snapshot, and once the ID is
+  # there, the list is too. In a subshell: if psql has already given up, the
+  # write's SIGPIPE ends the subshell, not this script.
+  ( printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
+      "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
+      "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
+      "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8 ) 2>/dev/null || true
+  snapshot=""
+  for _ in $(seq 1 120); do
+    if [ -s "$COPY_TMP/snapshot.id" ]; then
+      snapshot="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.id")"
+      [ -z "$snapshot" ] || break
+    fi
+    pid_alive "$snap_pid" || break
+    sleep 0.5
+  done
+  case "$snapshot" in ''|*[!0-9A-Fa-f-]*) ;; *) break ;; esac
+  # End the session before anything else: its transaction rolls back.
+  exec 8>&-
+  wait "$snap_pid" 2>/dev/null || true
+  snap_pid=""
+  snap_err="$(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')"
+  if [ "$attempt" -gt "$COPY_RETRIES" ] || ! connection_error "$COPY_TMP/snapshot.err"; then
+    die "could not export a snapshot on Heroku: $snap_err"
   fi
-  pid_alive "$snap_pid" || break
-  sleep 0.5
+  wait_s=$(( attempt * COPY_RETRY_SECONDS ))
+  warn "could not export a snapshot on Heroku (attempt $attempt of $((COPY_RETRIES + 1))): ${snap_err}. Trying again in ${wait_s}s"
+  sleep "$wait_s"
+  attempt=$((attempt + 1))
 done
-case "$snapshot" in
-  ''|*[!0-9A-Fa-f-]*) die "could not export a snapshot on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')" ;;
-esac
 xids="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.xids" 2>/dev/null || true)"
 case "$xids" in
   [0-9]*:[0-9]*:*) case "$xids" in *[!0-9:,]*) xids="" ;; esac ;;
@@ -237,34 +299,67 @@ log "snapshot $snapshot exported on Heroku, after Bucardo's triggers were in pla
 # tables not yet started are skipped: the rerun copies them all again anyway.
 # pg_restore runs with --verbose, and its lines go to the log as they come,
 # each starting with "pg_restore[<table>]:". pg_dump's go to the log if it fails.
+#
+# A connection that was refused or lost (connection_error in lib.sh) is tried
+# again, up to COPY_RETRIES times, COPY_RETRY_SECONDS longer apart each time,
+# once Render says the table is still empty. pg_restore copies in one
+# transaction, so a pg_restore that failed left nothing behind, unless its
+# connection was lost while it committed: then the rows may all be there,
+# and copying them again would fail on the primary key or, for the rows of an
+# insert-only table that have no key, double them.
 copy_table() {
-  local t="$1" d start st err est
+  local t="$1" d start st err est attempt=1 tries=$((COPY_RETRIES + 1)) wait_s rows retry note=""
   [ ! -e "$COPY_TMP/stop" ] || return 0
   d="$(mktemp -d "$COPY_TMP/t.XXXXXX")"
   start=$(date +%s)
   est="$(awk -F'\t' -v t="$t" '$1 == t { print ($2 >= 0 ? "~" $2 " rows, " : "") $3 " on Heroku"; exit }' "$COPY_TMP/estimates")"
   log "copying $t (${est:-size unknown}): pg_dump --snapshot=$COPY_SNAPSHOT --data-only --format=custom --compress=0 --table=$t | pg_restore --data-only --single-transaction --verbose, with session_replication_role = replica"
-  "$PG_DUMP" -d "$SRC_SERVICE" --snapshot="$COPY_SNAPSHOT" --data-only --format=custom --compress=0 \
-      --no-owner --no-privileges --strict-names --table="$t" 2>"$d/dump.err" |
-    PGOPTIONS="-c session_replication_role=replica -c statement_timeout=0 -c lock_timeout=0 -c client_min_messages=warning" \
-      "$PG_RESTORE" -d "$DST_SERVICE" --data-only --single-transaction --no-owner --no-privileges --verbose 2>&1 |
-    tee "$d/restore.err" | redact | sed -u "s|^pg_restore: |pg_restore[$t]: |" >&2
-  st="${PIPESTATUS[0]} ${PIPESTATUS[1]}"
-  if [ "$st" = "0 0" ]; then
-    printf '%s\n' "$t" >>"$COPY_COPIED"
-    log "copied $t in $(( $(date +%s) - start ))s ($(grep -c . "$COPY_COPIED") of $(cat "$COPY_TOTAL") tables)"
-    return 0
-  fi
+  while :; do
+    "$PG_DUMP" -d "$SRC_SERVICE" --snapshot="$COPY_SNAPSHOT" --data-only --format=custom --compress=0 \
+        --no-owner --no-privileges --strict-names --table="$t" 2>"$d/dump.err" |
+      PGOPTIONS="-c session_replication_role=replica -c statement_timeout=0 -c lock_timeout=0 -c client_min_messages=warning" \
+        "$PG_RESTORE" -d "$DST_SERVICE" --data-only --single-transaction --no-owner --no-privileges --verbose 2>&1 |
+      tee "$d/restore.err" | redact | sed -u "s|^pg_restore: |pg_restore[$t]: |" >&2
+    st="${PIPESTATUS[0]} ${PIPESTATUS[1]}"
+    if [ "$st" = "0 0" ]; then
+      printf '%s\n' "$t" >>"$COPY_COPIED"
+      log "copied $t in $(( $(date +%s) - start ))s ($(grep -c . "$COPY_COPIED") of $(cat "$COPY_TOTAL") tables)"
+      return 0
+    fi
+    retry=""
+    if [ "${st#* }" != 0 ] && connection_error "$d/dump.err" "$d/restore.err"; then
+      err="$(copy_errors "$d")"
+      while [ "$attempt" -lt "$tries" ] && [ ! -e "$COPY_TMP/stop" ]; do
+        wait_s=$(( attempt * COPY_RETRY_SECONDS ))
+        warn "copying $t failed on a connection (attempt $attempt of $tries): ${err:-no error message}. Trying again in ${wait_s}s"
+        sleep "$wait_s"
+        attempt=$((attempt + 1))
+        rows="$(psql_dst -c "SET statement_timeout = '60s'" -c "SELECT EXISTS (SELECT 1 FROM $t)" </dev/null 2>"$d/check.err")" || rows=""
+        case "$rows" in
+          f) retry=1; break ;;
+          t) note=". Render has rows in $t although its pg_restore failed, so it isn't copied again"; break ;;
+        esac
+        err="could not check that $t is still empty on Render: $(redact <"$d/check.err" | grep -v '^[[:space:]]*$' | tail -n1)"
+      done
+    fi
+    [ -n "$retry" ] || break
+    log "copying $t again (attempt $attempt of $tries)"
+  done
   : >"$COPY_TMP/stop"
   sed "s|^pg_dump: |pg_dump[$t]: |" "$d/dump.err" | redact >&2
-  # The summary leaves out pg_restore's --verbose progress lines when there
-  # are error lines to show.
-  err="$(cat "$d/restore.err" "$d/dump.err" | redact | grep -E 'error|ERROR|FATAL|DETAIL|HINT|CONTEXT|WARNING' ||
-         cat "$d/restore.err" "$d/dump.err" | redact)"
-  err="$(printf '%s\n' "$err" | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' | cut -c1-500)"
-  warn "copying $t failed after $(( $(date +%s) - start ))s (pg_dump exit ${st% *}, pg_restore exit ${st#* }): ${err:-no error message}"
-  printf '%s\t%s\n' "$t" "${err:-no error message}" >>"$COPY_TMP/failed"
+  err="$(copy_errors "$d")"
+  warn "copying $t failed after $(( $(date +%s) - start ))s$([ "$attempt" = 1 ] || printf ' and %s attempts' "$attempt") (pg_dump exit ${st% *}, pg_restore exit ${st#* }): ${err:-no error message}${note}"
+  printf '%s\t%s\n' "$t" "${err:-no error message}${note}" >>"$COPY_TMP/failed"
   return 1
+}
+
+# A failed copy_table attempt's errors on one line. It leaves out
+# pg_restore's --verbose progress lines when there are error lines to show.
+copy_errors() { # DIR
+  local err
+  err="$(cat "$1/restore.err" "$1/dump.err" | redact | grep -E 'error|ERROR|FATAL|DETAIL|HINT|CONTEXT|WARNING' ||
+         cat "$1/restore.err" "$1/dump.err" | redact)"
+  printf '%s\n' "$err" | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' | cut -c1-500
 }
 
 # Each table's rows (Heroku's estimate, -1 if never analyzed) and size, for
@@ -308,8 +403,9 @@ log "copying $total table(s) ($size on Heroku) with $JOBS parallel job(s), large
 started=$(date +%s)
 copy_progress 8>&- 9>&- &
 progress_pid=$!
-export COPY_SNAPSHOT="$snapshot" COPY_TMP PG_DUMP PG_RESTORE SRC_SERVICE DST_SERVICE PGSERVICEFILE COPY_TOTAL COPY_COPIED
-export -f copy_table log warn _log_line ts redact
+export COPY_SNAPSHOT="$snapshot" COPY_TMP PG_DUMP PG_RESTORE SRC_SERVICE DST_SERVICE PGSERVICEFILE COPY_TOTAL COPY_COPIED \
+  COPY_RETRIES COPY_RETRY_SECONDS
+export -f copy_table copy_errors connection_error psql_dst _psql log warn _log_line ts redact
 printf '%s\n' "$tables" | grep . | tr '\n' '\0' |
   xargs -0 -r -P "$JOBS" -I{} bash -c 'copy_table "$1"' copy_data {} 8>&- || true
 kill "$progress_pid" 2>/dev/null || true

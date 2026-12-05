@@ -370,6 +370,39 @@ EOF
   exit $fails
 ) || fails=$((fails + $?))
 
+# connection_error: which failures copy_data.sh tries again. The first is
+# what pg_dump and pg_restore wrote when Heroku refused a connection mid-copy.
+(
+  fails=0
+  export WORK_DIR="$T/connerr" SECRETS_DIR="$T/secrets"
+  # shellcheck source=sandbox/env.sh
+  . "$ROOT/sandbox/env.sh"
+  mkdir -p "$T/connerr"
+  ce() { # ce NAME yes|no TEXT...
+    local name="$1" want="$2" i=0 f files=()
+    shift 2
+    for f in "$@"; do i=$((i + 1)); printf '%s\n' "$f" >"$T/connerr/$i.err"; files+=("$T/connerr/$i.err"); done
+    connection_error "${files[@]}" && v=yes || v=no
+    check "connection_error: $name" "$want" "$v"
+    rm -f "$T"/connerr/*.err
+  }
+  ce "role at its limit" yes \
+    'pg_dump: error: connection to server at "db.example.com" (192.0.2.1), port 5432 failed: FATAL:  too many connections for role "u1"' \
+    'pg_restore: error: input file is too short (read 0, expected 5)'
+  ce "server at its limit" yes 'psql: error: connection to server at "h" (192.0.2.1), port 5432 failed: FATAL:  sorry, too many clients already'
+  ce "reserved slots" yes 'FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute'
+  ce "connection lost" yes 'pg_restore: error: could not execute query: server closed the connection unexpectedly'
+  ce "restarting" yes 'FATAL:  the database system is starting up'
+  ce "refused" yes 'connection to server at "h" (192.0.2.1), port 5432 failed: Connection refused'
+  ce "empty input alone" no 'pg_restore: error: input file is too short (read 0, expected 5)'
+  ce "wrong password" no 'connection to server at "h" (192.0.2.1), port 5432 failed: FATAL:  password authentication failed for user "u1"'
+  ce "rejected row" no 'pg_restore: error: COPY failed for table "products": ERROR:  new row for relation "products" violates check constraint "e2e_reject"'
+  ce "missing table" no 'pg_dump: error: no matching tables were found for pattern "public.gone"'
+  connection_error "$T/connerr/none.err" && v=yes || v=no
+  check "connection_error: no file" no "$v"
+  exit $fails
+) || fails=$((fails + $?))
+
 # runnable_sql: preflight's SQL for Run it for me. The expected hash is a
 # literal from Python's hashlib, not from the sha256sum the helper uses.
 (
