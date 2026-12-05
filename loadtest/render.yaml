@@ -40,8 +40,14 @@ services:
     authentication:
       enabled: true
     buildCommand: pip install -r loadtest/requirements.txt
+    # --workers 1: the rate, pauses and connection pools live in the process,
+    # so the app must be one process. Without the flag uvicorn starts
+    # WEB_CONCURRENCY workers, and Render sets that from the plan's CPUs: on a
+    # 2-CPU plan two engines each sent the full rate to Heroku, each held its
+    # own pool under the user's connection limit, and each button reached
+    # only the worker that took the request.
     startCommand: >-
-      uvicorn --factory pgload.web:app_from_env --app-dir loadtest
+      uvicorn --factory pgload.web:app_from_env --app-dir loadtest --workers 1
       --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
     healthCheckPath: /healthz
     envVars:

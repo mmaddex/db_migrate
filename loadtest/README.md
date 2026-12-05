@@ -306,6 +306,15 @@ concurrency limit is reached, requests are counted as **shed** rather than
 queued, so the achieved rate drops below the target and you see it. One
 process sustains about 2,000 req/s.
 
+The app must run as one process: the rate, the pauses and the connection
+pools are held in memory. The Blueprint's start command passes `--workers 1`
+to uvicorn. Without it, uvicorn starts `WEB_CONCURRENCY` worker processes,
+and Render sets that from the plan's CPUs. On a 2-CPU plan, two engines each
+sent the full rate, each kept its own pool under the database user's
+connection limit, and each button reached only the worker that took the
+request. The Timeline, which adds up every process, showed twice the rate
+the control bar showed. If you change the start command, keep `--workers 1`.
+
 The mix has 51 queries, each with a weight you can change live:
 
 - **Primary key** and **btree** lookups: unique, expression (`lower`,
