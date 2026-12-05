@@ -173,6 +173,11 @@ grep -qF '`ALTER USER migration_super_user WITH SUPERUSER;`' <<<"$out" || { echo
 grep -q 'CREATE USER' <<<"$out" && { echo "$out"; fail "preflight still asks people to create the user"; }
 grep -q 'INFO: *created the Render role migration_super_user' <<<"$out" || { echo "$out"; fail "preflight didn't say it created migration_super_user"; }
 grep -qF -e "$RENDER_SUPERUSER_PASSWORD" -e "$RENDER_SUPERUSER_VERIFIER" <<<"$out" && fail "preflight output shows the superuser password or verifier"
+# That SQL is for Render support: Run it for me mustn't offer it. (It may
+# offer other SQL, such as the custom SRIDs'.)
+mig jq -e --arg s 'ALTER USER migration_super_user WITH SUPERUSER;' 'type == "array" and all(.[]; .sql != $s)' \
+  /var/lib/migrate/artifacts/fixes/fixes.json >/dev/null \
+  || fail "preflight offers to run SQL only Render support can run: $(mig cat /var/lib/migrate/artifacts/fixes/fixes.json)"
 # Created with the verifier, so the password never reached the server.
 [ "$(admin_nogrant -c "$super_role_q")" = "false $RENDER_SUPERUSER_VERIFIER" ] || fail "migration_super_user on target-nogrant: $(admin_nogrant -c "$super_role_q")"
 pass "blocked, with migration_super_user created and only the support step left: $(grep -m1 'session_replication_role' <<<"$out" | cut -c1-80)..."
@@ -281,6 +286,15 @@ grep -q "WARN: *Heroku's public.spatial_ref_sys has 1 custom SRID(s) that didn't
 srid_sql="$(grep -o "WARN: *Heroku's public.spatial_ref_sys .*" <<<"$blocked_out" | grep -o '`[^`]*`' | tr -d '`')"
 [[ "$srid_sql" == 'CREATE SCHEMA IF NOT EXISTS "public"; CREATE EXTENSION IF NOT EXISTS "postgis" WITH SCHEMA "public"; INSERT INTO public.spatial_ref_sys '* ]] \
   || fail "unexpected SQL for the custom SRID: $srid_sql"
+# Who can run it: the steps' superuser if they log in as one (Run it for me),
+# else Render support. The database's own user can't write to the table.
+if [ "$E2E_SUPERUSER" = yes ]; then
+  srid_who='` Run it for me runs it as migration_super_user, a superuser. Run as the Render database'"'"'s own user, it may fail with permission denied for table spatial_ref_sys.'
+else
+  srid_who='` If Render answers permission denied for table spatial_ref_sys, ask Render support to run it.'
+fi
+grep "WARN: *Heroku's public.spatial_ref_sys" <<<"$blocked_out" | grep -qF -- "$srid_who" \
+  || { echo "$blocked_out"; fail "the custom SRID warning doesn't say who can run its SQL (E2E_SUPERUSER=$E2E_SUPERUSER)"; }
 # The app role may create the stand-in (it's trusted), but what its script
 # creates belongs to the bootstrap superuser, so the INSERT is refused, all of
 # it rolls back, and the warning says to ask Render support. admin_dst stands
@@ -299,14 +313,20 @@ fixes="$(mig cat /var/lib/migrate/artifacts/fixes/fixes.json)"
 srid_sha="$(printf '%s' "$srid_sql" | sha256sum | cut -d' ' -f1)"
 [ "$(jq -r --arg s "$srid_sha" '.[] | select(.sha == $s) | .db + " " + .sql' <<<"$fixes")" = "render $srid_sql" ] \
   || { echo "$fixes"; fail "preflight didn't save the custom SRID SQL for Run it for me"; }
-jq -e 'any(.[]; .sql | test("ALTER USER|DROP ROLE"))' <<<"$fixes" >/dev/null && fail "preflight offers to run SQL only Render support can: $fixes"
 set +e
 out="$(mig /opt/migrate/fix.sh run --expect "$srid_sha" 2>&1)"; rc=$?
 out2="$(mig /opt/migrate/fix.sh run --confirm --expect "$(printf 'f%.0s' $(seq 64))" 2>&1)"; rc2=$?
-out3="$(mig /opt/migrate/fix.sh run --confirm --expect "$srid_sha" 2>&1)"; rc3=$?
 set -e
 [ $rc -ne 0 ] || fail "fix.sh ran without --confirm"
 [ $rc2 -ne 0 ] && grep -q "the latest preflight doesn't offer this SQL" <<<"$out2" || { echo "$out2"; fail "fix.sh ran SQL preflight didn't offer"; }
+# A saved file whose content no longer has its hash isn't run either. (Before
+# the run that succeeds: fix.sh removes the file once its SQL has run.)
+fixf="/var/lib/migrate/artifacts/fixes/$srid_sha.sql"
+mig bash -c "cp -p '$fixf' '$fixf.orig' && printf ' SELECT 1;' >>'$fixf'"
+set +e; out4="$(mig /opt/migrate/fix.sh run --confirm --expect "$srid_sha" 2>&1)"; rc4=$?; set -e
+mig bash -c "mv '$fixf.orig' '$fixf'"
+[ $rc4 -ne 0 ] && grep -q "the saved SQL's sha256 is [0-9a-f]*, not $srid_sha" <<<"$out4" || { echo "$out4"; fail "fix.sh ran a saved file whose hash changed"; }
+set +e; out3="$(mig /opt/migrate/fix.sh run --confirm --expect "$srid_sha" 2>&1)"; rc3=$?; set -e
 if [ "$(dst -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")" = t ]; then
   [ $rc3 = 0 ] && grep -q '^INSERT 0 1' <<<"$out3" && grep -q '=== Render: done' <<<"$out3" \
     || { echo "$out3"; fail "fix.sh as $STEP_ROLE, a superuser, didn't add the SRID"; }
@@ -320,7 +340,7 @@ else
   [ "$(admin_dst -c "SELECT count(*) FROM pg_extension WHERE extname = 'postgis'")" = 0 ] || fail "the failed fix.sh left PostGIS on Render"
   pass "fix.sh as $STEP_ROLE was refused, kept nothing, and said to ask Render support"
 fi
-grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$out$out2$out3" && fail "fix.sh output leaked a password"
+grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$out$out2$out3$out4" && fail "fix.sh output leaked a password"
 admin_dst -c "$srid_sql" >/dev/null
 admin_dst -c "$srid_sql" >/dev/null || fail "the custom SRID SQL can't run twice"
 [ "$(admin_dst -c "SELECT auth_name || ' ' || srtext FROM public.spatial_ref_sys WHERE srid = 910001")" = "pgm LOCAL_CS[\"pg-migrate's test grid\"]" ] \
@@ -509,6 +529,14 @@ mig grep -q 'leaving out public.spatial_ref_sys: an extension owns it' /var/lib/
 ! mig grep -q 'copying public.spatial_ref_sys' /var/lib/migrate/logs/migrate.log || fail "copy_data copied spatial_ref_sys, which PostGIS owns"
 pass "Bucardo and copy_data left out public.spatial_ref_sys"
 
+wait_replicated() { # wait_replicated EXTERNAL_REF TIMEOUT_S
+  for i in $(seq 1 "$2"); do
+    [ "$(dst -c "SELECT count(*) FROM public.customers WHERE external_ref = '$1'")" = 1 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
 step "an update or delete on Heroku of a row without a replication key: status reports it"
 mig grep -q 'insert-only tables: public.page_views\.' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't watch page_views's old rows"
 [ "$(src -c "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.page_views'::regclass AND tgname = 'bucardo_pgmigrate_old_rows'")" = 1 ] \
@@ -522,7 +550,16 @@ st="$(mig /opt/migrate/status.sh --json)"
 jq -e '(.healthy | not) and any(.errors[]; startswith("Heroku changed 2 row(s) that have no replication key after the copy (public.page_views: 1 DELETE since ")
        and contains("; public.page_views: 1 UPDATE since "))' >/dev/null <<<"$st" \
   || { jq -c '{healthy, errors}' <<<"$st"; fail "status didn't report the changed rows without a key"; }
-pass "status reports the delete and the update Bucardo can't replicate; Reset and Copy data follow"
+# Bucardo must never see those changes: an entry with a NULL key in its delta
+# table fails every run after it, for every table.
+delta="$(src -c "SELECT 'bucardo.' || quote_ident(deltaname) FROM bucardo.bucardo_delta_names WHERE tablename = 'public.page_views'")"
+[ -n "$delta" ] || fail "Bucardo has no delta table for public.page_views"
+[ "$(src -c "SELECT count(*) FROM $delta WHERE mig_id IS NULL")" = 0 ] \
+  || fail "Bucardo's delta table for page_views has entries without a key: every sync run fails on them"
+src -c "INSERT INTO public.customers (email, external_ref, name) VALUES ('keyless@example.com', 'cus_after_keyless', 'After keyless')"
+wait_replicated cus_after_keyless 60 \
+  || { mig tail -n 20 /var/lib/migrate/logs/log.bucardo; fail "replication stopped after the changes to rows without a key"; }
+pass "status reports the delete and the update Bucardo can't replicate, and replication goes on; Reset and Copy data follow"
 
 step "reset_target.sh returns Render to the post-schema state"
 stop_writer
@@ -705,14 +742,6 @@ render_outage() { # render_outage: stop the target until Bucardo has started wit
   for i in $(seq 1 30); do "${COMPOSE[@]}" exec -T target pg_isready -q -h 127.0.0.1 && break; sleep 1; done
   pass "Render was down while Bucardo started, and Bucardo (MCP $OUTAGE_MCP) runs without the sync"
 }
-wait_replicated() { # wait_replicated EXTERNAL_REF TIMEOUT_S
-  for i in $(seq 1 "$2"); do
-    [ "$(dst -c "SELECT count(*) FROM public.customers WHERE external_ref = '$1'")" = 1 ] && return 0
-    sleep 1
-  done
-  return 1
-}
-
 step "Restart Bucardo / watchdog brings back a sync Bucardo lost while Render was down"
 mig bash -c '. /opt/migrate/env.sh && stop_watchdog'
 render_outage

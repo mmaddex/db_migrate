@@ -27,12 +27,20 @@
 # Insert-only tables (keys.sh insert-only): their rows from before the
 # replication key was added have none (NULL). The copy has them as they are
 # at the snapshot, but Bucardo can't replicate a later update or delete of
-# one: it records the NULL key and replays nothing. So between steps 1 and 3
-# a trigger on Heroku starts logging every such change, and the snapshot's
-# transaction list is kept in $STATE_DIR/copy.snapshot: old_row_changes
-# (lib.sh) reports the changes the copy doesn't have, status.sh shows them
-# as an error and cutover.sh refuses. The trigger, its function and the log
-# are in the bucardo schema, so Clean up Heroku removes them with Bucardo's.
+# one. Its delta trigger records the change with a NULL key, and every run
+# after that fails on it ("invalid input syntax for type bigint"), so
+# nothing replicates for any table, and a new copy doesn't help: the entry
+# stays in Heroku's delta table. So between steps 1 and 3, for each such
+# table:
+#   * a trigger on Heroku starts logging every such change, and the
+#     snapshot's transaction list is kept in $STATE_DIR/copy.snapshot:
+#     old_row_changes (lib.sh) reports the changes the copy doesn't have,
+#     status.sh shows them as an error and cutover.sh refuses;
+#   * a trigger on its Bucardo delta table drops entries with a NULL key, so
+#     Bucardo never sees them, and the entries already there go. Those are
+#     from before the snapshot, so the copy has their changes.
+# The triggers, their functions and the log are in the bucardo schema, so
+# Clean up Heroku removes them with Bucardo's.
 #
 # Why not Bucardo's onetimecopy: it copies one table at a time through
 # Bucardo, and a copy that restarts (Bucardo or a database restarting
@@ -89,8 +97,11 @@ start_sync --configure-only || die "configuring Bucardo failed (see above). Fix 
 
 # ------------------------------------------- 1b. insert-only tables' old rows
 # The column keys.sh added insert-only, found by its comment.
+# With each, its Bucardo delta table (start_sync.sh --configure-only made it).
 old_row_tables="$(psql_src -c "
-  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(a.attname)
+  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), quote_ident(a.attname),
+         coalesce((SELECT 'bucardo.' || quote_ident(d.deltaname) FROM bucardo.bucardo_delta_names d
+                   WHERE d.sync = $(lit "$SYNC_NAME") AND d.tablename = n.nspname || '.' || c.relname), '')
   FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE $(migrated_tables_where) AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
     AND col_description(c.oid, a.attnum) LIKE 'pg-migrate replication key, insert-only%'
@@ -113,16 +124,28 @@ BEGIN
   RETURN NULL;
 END
 $pgm$;
+CREATE OR REPLACE FUNCTION bucardo.pgmigrate_skip_row() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $pgm$
+BEGIN
+  RETURN NULL;
+END
+$pgm$;
 SQL
   # One table per transaction, with a short lock timeout: CREATE TRIGGER
-  # waits for the table's writers, and new writers wait behind it.
-  while IFS=$'\t' read -r t col; do
+  # waits for the table's writers, and new writers wait behind it. The
+  # delta table's trigger comes before its DELETE, so the lock it takes
+  # keeps new entries out until the trigger drops them.
+  while IFS=$'\t' read -r t col delta; do
     [ -n "$t" ] || continue
+    [ -n "$delta" ] || die "Bucardo has no delta table for $t on Heroku; run copy_data.sh again"
     done_t=0
     for attempt in 1 2 3 4 5; do
       if err="$(psql_src -c "SET lock_timeout = '5s'" -c "
            CREATE OR REPLACE TRIGGER bucardo_pgmigrate_old_rows AFTER UPDATE OR DELETE ON $t
-           FOR EACH ROW WHEN (OLD.$col IS NULL) EXECUTE FUNCTION bucardo.pgmigrate_old_row_change()" \
+           FOR EACH ROW WHEN (OLD.$col IS NULL) EXECUTE FUNCTION bucardo.pgmigrate_old_row_change();
+           CREATE OR REPLACE TRIGGER pgmigrate_skip_keyless BEFORE INSERT ON $delta
+           FOR EACH ROW WHEN (NEW.$col IS NULL) EXECUTE FUNCTION bucardo.pgmigrate_skip_row();
+           DELETE FROM $delta WHERE $col IS NULL" \
            </dev/null 2>&1 >/dev/null)"; then
         done_t=1; break
       fi
@@ -131,7 +154,7 @@ SQL
     done
     [ $done_t = 1 ] || die "could not put the trigger that watches $t's old rows on Heroku. Retry Copy data when Heroku is quieter"
   done <<<"$old_row_tables"
-  log "Heroku logs any update or delete of a row without a key in $(grep -c . <<<"$old_row_tables") insert-only table(s)"
+  log "Heroku logs any update or delete of a row without a key in $(grep -c . <<<"$old_row_tables") insert-only table(s), and keeps them out of Bucardo's delta tables"
 fi
 
 # The tables to copy, largest first so the longest copies start first.

@@ -370,5 +370,35 @@ EOF
   exit $fails
 ) || fails=$((fails + $?))
 
+# runnable_sql: preflight's SQL for Run it for me. The expected hash is a
+# literal from Python's hashlib, not from the sha256sum the helper uses.
+(
+  fails=0
+  export WORK_DIR="$T/fixes" SECRETS_DIR="$T/secrets"
+  export RENDER_DATABASE_URL='postgresql://r_user:hunter2-secret@dpg-abc-a.oregon-postgres.render.com/r_db'
+  # shellcheck source=sandbox/env.sh
+  . "$ROOT/sandbox/env.sh"
+  ensure_dirs
+  sql="INSERT INTO public.spatial_ref_sys (srid, auth_name) VALUES (910001, 'São Paulo \"grid\"') ON CONFLICT (srid) DO NOTHING;"
+  want=bce22f44ab314e85351abc12a639d0276883596b684bf678edd008f5c1671fc8
+  reset_runnable_sql
+  check "fixes: none after reset" '[]' "$(jq -c . "$FIX_DIR/fixes.json")"
+  check "fixes: prints the SQL as given" "$sql" "$(runnable_sql render "$sql")"
+  check "fixes: saved under its sha256" "$sql" "$(cat "$FIX_DIR/$want.sql" 2>/dev/null)"
+  check "fixes: saved without a trailing newline" "$(printf '%s' "$sql" | wc -c)" "$(wc -c <"$FIX_DIR/$want.sql" 2>/dev/null)"
+  check "fixes: listed with its database" "$want render true" \
+    "$(jq -r --arg s "$sql" '.[] | "\(.sha) \(.db) \(.sql == $s)"' "$FIX_DIR/fixes.json")"
+  runnable_sql heroku 'SELECT 1;' >/dev/null
+  runnable_sql render "$sql" >/dev/null
+  check "fixes: the same SQL once" "2 heroku" "$(jq -r '"\(length) \(map(select(.sql == "SELECT 1;")) | .[0].db)"' "$FIX_DIR/fixes.json")"
+  # SQL with a secret in it would show as **** on the page: printed, never saved.
+  leak="ALTER ROLE r_user PASSWORD 'hunter2-secret';"
+  check "fixes: SQL redact changes is still printed" "$leak" "$(runnable_sql render "$leak")"
+  check "fixes: but not saved" "2 2" "$(jq length "$FIX_DIR/fixes.json") $(find "$FIX_DIR" -name '*.sql' | wc -l | tr -d ' ')"
+  reset_runnable_sql
+  check "fixes: reset removes the files" "[] 0" "$(jq -c . "$FIX_DIR/fixes.json") $(find "$FIX_DIR" -name '*.sql' | wc -l | tr -d ' ')"
+  exit $fails
+) || fails=$((fails + $?))
+
 if [ "$fails" -ne 0 ]; then echo "$fails failure(s)"; exit 1; fi
 echo "all unit tests passed"

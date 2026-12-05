@@ -274,6 +274,28 @@ run_sql() { # run_sql <service> <label> <file> [psql args...]
   return $rc
 }
 
+# SQL that a preflight warning shows and the app can run for people (Run it
+# for me). runnable_sql render|heroku SQL prints SQL, to go between the
+# warning's backticks, and saves it as $FIX_DIR/<sha256>.sql with an entry in
+# fixes.json. fix.sh runs a file only by that hash, which the web app takes
+# from the SQL the page showed. SQL that redact would change isn't saved: the
+# page couldn't show what would run. SQL only Render support can run (role
+# attributes) doesn't go through here.
+reset_runnable_sql() {
+  rm -rf "$FIX_DIR"
+  mkdir -p "$FIX_DIR"
+  printf '[]\n' >"$FIX_DIR/fixes.json"
+}
+runnable_sql() { # render|heroku SQL
+  local db="$1" sql="$2" sha
+  printf '%s' "$sql"
+  [ "$(printf '%s' "$sql" | redact)" = "$sql" ] || return 0
+  sha="$(printf '%s' "$sql" | sha256sum | cut -d' ' -f1)"
+  printf '%s' "$sql" >"$FIX_DIR/$sha.sql"
+  jq --arg sha "$sha" --arg db "$db" --arg sql "$sql" '. + [{sha: $sha, db: $db, sql: $sql}] | unique_by(.sha)' \
+    "$FIX_DIR/fixes.json" >"$FIX_DIR/fixes.json.tmp" && mv "$FIX_DIR/fixes.json.tmp" "$FIX_DIR/fixes.json"
+}
+
 # SQL array literal of the configured schemas: ARRAY['public','app'].
 schemas_sql() {
   local out="" s

@@ -52,25 +52,9 @@ finish() {
 # shellcheck disable=SC2154  # rc is assigned inside the trap
 trap 'rc=$?; if [ $rc -ne 0 ] && [ -z "${FINISHED:-}" ]; then blocker "preflight aborted unexpectedly (exit $rc)"; FINISHED=1; finish || true; fi' EXIT
 
-# SQL that a warning shows and the app can run on the user's behalf (Run it
-# for me): runnable_sql render|heroku SQL prints SQL, to go between the
-# warning's backticks, and saves it as $FIX_DIR/<sha256>.sql with an entry in
-# fixes.json. fix.sh runs a file only by that hash, which the web app takes
-# from the SQL the page showed. SQL that redact would change isn't saved: the
-# page couldn't show what would run. SQL only Render support can run (role
-# attributes) doesn't go through here.
-rm -rf "$FIX_DIR"
-mkdir -p "$FIX_DIR"
-printf '[]\n' >"$FIX_DIR/fixes.json"
-runnable_sql() { # render|heroku SQL
-  local db="$1" sql="$2" sha
-  printf '%s' "$sql"
-  [ "$(printf '%s' "$sql" | redact)" = "$sql" ] || return 0
-  sha="$(printf '%s' "$sql" | sha256sum | cut -d' ' -f1)"
-  printf '%s' "$sql" >"$FIX_DIR/$sha.sql"
-  jq --arg sha "$sha" --arg db "$db" --arg sql "$sql" '. + [{sha: $sha, db: $db, sql: $sql}] | unique_by(.sha)' \
-    "$FIX_DIR/fixes.json" >"$FIX_DIR/fixes.json.tmp" && mv "$FIX_DIR/fixes.json.tmp" "$FIX_DIR/fixes.json"
-}
+# SQL a warning shows that the app can run for people goes through
+# runnable_sql (lib.sh): each preflight starts with none.
+reset_runnable_sql
 
 # ------------------------------------------------------------ configuration
 for var in HEROKU_DATABASE_URL RENDER_DATABASE_URL; do
@@ -362,7 +346,14 @@ if [ -n "$custom" ]; then
                         ', ' ORDER BY srid)
       FROM $srs WHERE srid = ANY ('{$missing}'::int[])")"
     n_missing="$(tr ',' '\n' <<<"$missing" | grep -c .)"
-    warning "Heroku's $srs has $n_missing custom SRID(s) that didn't come with PostGIS, and Render lacks them: $(srid_list "$missing"). pg-migrate doesn't copy spatial_ref_sys, because Render's PostGIS brings its own, so ST_Transform and other functions that look these SRIDs up would fail on Render. To fix, run this on Render, then run preflight again: \`$(runnable_sql render "${create}INSERT INTO $r_srs (srid, auth_name, auth_srid, srtext, proj4text) VALUES $values ON CONFLICT (srid) DO NOTHING;")\` If Render answers permission denied for table spatial_ref_sys, ask Render support to run it."
+    # Who can write to Render's spatial_ref_sys: its owner (the role that
+    # created PostGIS) or a superuser. The database's own user usually can't.
+    if render_superuser_in_use; then
+      srs_who="Run it for me runs it as $(render_superuser_role), a superuser. Run as the Render database's own user, it may fail with permission denied for table spatial_ref_sys."
+    else
+      srs_who="If Render answers permission denied for table spatial_ref_sys, ask Render support to run it."
+    fi
+    warning "Heroku's $srs has $n_missing custom SRID(s) that didn't come with PostGIS, and Render lacks them: $(srid_list "$missing"). pg-migrate doesn't copy spatial_ref_sys, because Render's PostGIS brings its own, so ST_Transform and other functions that look these SRIDs up would fail on Render. To fix, run this on Render, then run preflight again: \`$(runnable_sql render "${create}INSERT INTO $r_srs (srid, auth_name, auth_srid, srtext, proj4text) VALUES $values ON CONFLICT (srid) DO NOTHING;")\` $srs_who"
   fi
 fi
 
