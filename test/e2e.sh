@@ -594,9 +594,29 @@ admin_dst -c "ALTER TABLE public.products DROP CONSTRAINT e2e_reject"
 # TRUNCATE gives a table a new file; DELETE, as Bucardo's onetimecopy used,
 # keeps the old one and the dead rows' space in it.
 filenode="$(dst -c "SELECT pg_relation_filenode('public.products')")"
-mig /opt/migrate/copy_data.sh
+# The job log (what the app shows) names pg_dump and pg_restore, streams
+# pg_restore's lines, and reports progress while a table loads. A CHECK
+# that sleeps per row (session_replication_role doesn't skip CHECKs) makes
+# public.orders' 20,000 rows take several seconds; progress every second.
+src -c "ANALYZE public.orders"
+admin_dst -c "CREATE FUNCTION public.e2e_slow_row() RETURNS boolean LANGUAGE sql AS 'SELECT pg_sleep(0.0004) IS NOT NULL'"
+admin_dst -c "ALTER TABLE public.orders ADD CONSTRAINT e2e_slow CHECK (public.e2e_slow_row()) NOT VALID"
+mig env COPY_PROGRESS_SECONDS=1 /opt/migrate/job.sh start copy_data.sh >/dev/null
+set +e; mig /opt/migrate/job.sh wait copy_data.sh 600; rc=$?; set -e
+copy_log="$(mig /opt/migrate/job.sh log copy_data.sh 0)"
+admin_dst -c "ALTER TABLE public.orders DROP CONSTRAINT e2e_slow" -c "DROP FUNCTION public.e2e_slow_row()"
+[ $rc = 0 ] || { printf '%s\n' "$copy_log" | tail -40; fail "the rerun of copy_data.sh failed"; }
 [ "$(dst -c "SELECT pg_relation_filenode('public.products')")" != "$filenode" ] || fail "the rerun didn't empty public.products with TRUNCATE"
-pass "the rerun emptied Render's tables with TRUNCATE and copied every table"
+for want in 'using pg_dump \(PostgreSQL\) [0-9.]+.* and pg_restore \(PostgreSQL\) [0-9.]+' \
+            'copying public\.orders \(~[0-9]+ rows, [0-9]+ [kMG]?B on Heroku\): pg_dump --snapshot=[0-9A-F-]+ --data-only --format=custom --compress=0 --table=public\.orders \| pg_restore --data-only --single-transaction --verbose' \
+            '^pg_restore\[public\.orders\]: processing data for table "public\.orders"' \
+            'progress: public\.orders: pg_restore has loaded [0-9]+ row\(s\) of ~[0-9]+ \([0-9]+%\), [0-9]+ [a-zA-Z]+, on Render' \
+            'progress: [0-9]+ of [0-9]+ table\(s\) copied, [0-9]+s since the copy began' \
+            'copied public\.orders in [0-9]+s'; do
+  grep -qE -- "$want" <<<"$copy_log" || { printf '%s\n' "$copy_log" | grep -v '^[[:space:]]*$' | tail -60; fail "copy_data's job log lacks: $want"; }
+done
+grep -q 'migrator-pass\|super-pass\|app:pass\|app%3Apass' <<<"$copy_log" && fail "copy_data's job log shows a password"
+pass "the rerun emptied Render's tables with TRUNCATE and copied every table; its job log shows pg_dump | pg_restore, pg_restore's lines and progress: $(grep -m1 -oE 'progress: public\.orders: [^,]*' <<<"$copy_log")"
 mig /opt/migrate/start_sync.sh >/dev/null 2>&1 || fail "start_sync.sh is not idempotent"
 out="$(mig /opt/migrate/copy_data.sh 2>&1)" || { printf '%s\n' "$out"; fail "copy_data.sh failed once the data was copied"; }
 grep -q 'data already copied' <<<"$out" || { printf '%s\n' "$out"; fail "copy_data.sh didn't skip the copy once the data was copied"; }

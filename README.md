@@ -248,6 +248,12 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
       sandbox's disk. Load schema deferred the indexes, so Render maintains
       only the primary keys and the unique indexes that foreign keys and
       Bucardo need while the rows load.
+      The job log names the `pg_dump` and `pg_restore` versions and each
+      table's command, and shows `pg_restore --verbose` output as
+      `pg_restore[<table>]: ...`. Every `COPY_PROGRESS_SECONDS` (default
+      30) it logs, for each table loading, the rows `pg_restore` has loaded
+      on Render (from `pg_stat_progress_copy`, Postgres 14 and later)
+      against Heroku's estimate, then how many tables are done.
    5. It runs `start_sync.sh`, which starts Bucardo. Bucardo replays the
       changes Heroku recorded since step 1, then keeps replicating. A change
       made between steps 1 and 3 is in the copy too. Bucardo replays a

@@ -105,6 +105,8 @@ umask 022
 # Each one is a COPY on both databases: keep it at or below the CPUs of the
 # smaller of the two plans.
 : "${COPY_JOBS:=4}"
+# copy_data.sh logs each table's progress this often while tables load.
+: "${COPY_PROGRESS_SECONDS:=30}"
 # How long Build indexes waits, in seconds, for Render's database to answer
 # again when it stops answering mid-build (a restart or a failover).
 : "${INDEX_RENDER_WAIT:=900}"
@@ -118,7 +120,7 @@ umask 022
 # only from this percentage of the database's size (a number, 0 = always).
 : "${KEYS_DISK_WARN_PERCENT:=5}"
 export SYNC_NAME SCHEMAS PGCONNECT_TIMEOUT PGAPPNAME WATCHDOG_INTERVAL \
-  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM COPY_JOBS INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
+  LOG_ROTATE_MB INDEX_MAINTENANCE_WORK_MEM COPY_JOBS COPY_PROGRESS_SECONDS INDEX_RENDER_WAIT CUTOVER_KICK_TIMEOUT SYNC_START_TIMEOUT \
   STATUS_EXACT_COUNT_MB KEYS_DISK_WARN_PERCENT
 
 # Locale for tools; C.UTF-8 always exists in Debian.

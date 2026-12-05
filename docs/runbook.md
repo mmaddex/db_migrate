@@ -183,7 +183,10 @@ remove the key (**Remove replication keys**) and add it again.
      Heroku records each change for Bucardo.
    - It copies every table with `pg_dump` piped into `pg_restore`, 4 tables
      at a time and largest first (`COPY_JOBS`), from one snapshot taken
-     after the triggers went on.
+     after the triggers went on. The job log shows each table's command,
+     `pg_restore`'s own lines, and every 30 seconds
+     (`COPY_PROGRESS_SECONDS`) the rows loaded so far per table, so a copy
+     that takes hours shows it's moving.
    - It starts Bucardo, which replays the changes made during the copy and
      then keeps replicating.
 

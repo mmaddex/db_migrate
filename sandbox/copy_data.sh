@@ -181,8 +181,9 @@ printf '%s\n' "$total" >"$COPY_TOTAL"
 
 # ------------------------------------------------------------- 3. snapshot
 COPY_TMP="$(mktemp -d)"
-snap_pid=""
+snap_pid="" progress_pid=""
 finish() {
+  if [ -n "$progress_pid" ]; then kill "$progress_pid" 2>/dev/null || true; fi
   # Closing the FIFO ends the snapshot's psql; without a COMMIT, its
   # read-only transaction rolls back.
   { exec 8>&-; } 2>/dev/null || true
@@ -234,16 +235,20 @@ log "snapshot $snapshot exported on Heroku, after Bucardo's triggers were in pla
 # = replica turns off foreign key checks and triggers while the tables load
 # in any order (preflight checked the login can set it). After a failure,
 # tables not yet started are skipped: the rerun copies them all again anyway.
+# pg_restore runs with --verbose, and its lines go to the log as they come,
+# each starting with "pg_restore[<table>]:". pg_dump's go to the log if it fails.
 copy_table() {
-  local t="$1" d start st err
+  local t="$1" d start st err est
   [ ! -e "$COPY_TMP/stop" ] || return 0
   d="$(mktemp -d "$COPY_TMP/t.XXXXXX")"
   start=$(date +%s)
-  log "copying $t"
+  est="$(awk -F'\t' -v t="$t" '$1 == t { print ($2 >= 0 ? "~" $2 " rows, " : "") $3 " on Heroku"; exit }' "$COPY_TMP/estimates")"
+  log "copying $t (${est:-size unknown}): pg_dump --snapshot=$COPY_SNAPSHOT --data-only --format=custom --compress=0 --table=$t | pg_restore --data-only --single-transaction --verbose, with session_replication_role = replica"
   "$PG_DUMP" -d "$SRC_SERVICE" --snapshot="$COPY_SNAPSHOT" --data-only --format=custom --compress=0 \
       --no-owner --no-privileges --strict-names --table="$t" 2>"$d/dump.err" |
     PGOPTIONS="-c session_replication_role=replica -c statement_timeout=0 -c lock_timeout=0 -c client_min_messages=warning" \
-      "$PG_RESTORE" -d "$DST_SERVICE" --data-only --single-transaction --no-owner --no-privileges 2>"$d/restore.err"
+      "$PG_RESTORE" -d "$DST_SERVICE" --data-only --single-transaction --no-owner --no-privileges --verbose 2>&1 |
+    tee "$d/restore.err" | redact | sed -u "s|^pg_restore: |pg_restore[$t]: |" >&2
   st="${PIPESTATUS[0]} ${PIPESTATUS[1]}"
   if [ "$st" = "0 0" ]; then
     printf '%s\n' "$t" >>"$COPY_COPIED"
@@ -251,19 +256,64 @@ copy_table() {
     return 0
   fi
   : >"$COPY_TMP/stop"
-  cat "$d/dump.err" "$d/restore.err" | redact >&2
-  err="$(cat "$d/restore.err" "$d/dump.err" | redact | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' | cut -c1-500)"
+  sed "s|^pg_dump: |pg_dump[$t]: |" "$d/dump.err" | redact >&2
+  # The summary leaves out pg_restore's --verbose progress lines when there
+  # are error lines to show.
+  err="$(cat "$d/restore.err" "$d/dump.err" | redact | grep -E 'error|ERROR|FATAL|DETAIL|HINT|CONTEXT|WARNING' ||
+         cat "$d/restore.err" "$d/dump.err" | redact)"
+  err="$(printf '%s\n' "$err" | sed -E 's/^(pg_dump|pg_restore): //' | grep -v '^[[:space:]]*$' | tr -s '\t\n' '  ' | cut -c1-500)"
   warn "copying $t failed after $(( $(date +%s) - start ))s (pg_dump exit ${st% *}, pg_restore exit ${st#* }): ${err:-no error message}"
   printf '%s\t%s\n' "$t" "${err:-no error message}" >>"$COPY_TMP/failed"
   return 1
 }
 
-log "copying $total table(s) ($size on Heroku) with $JOBS parallel job(s), largest first"
+# Each table's rows (Heroku's estimate, -1 if never analyzed) and size, for
+# the log and the progress lines.
+psql_src -c "
+  SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), c.reltuples::bigint,
+         pg_size_pretty(pg_relation_size(c.oid))
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE $(migrated_tables_where) AND c.relkind = 'r'" </dev/null >"$COPY_TMP/estimates" 2>/dev/null || : >"$COPY_TMP/estimates"
+
+# Every COPY_PROGRESS_SECONDS while tables load: for each COPY pg_restore is
+# running on Render, the rows it has loaded (pg_stat_progress_copy, Postgres
+# 14 and later) against Heroku's estimate, then how many tables are done.
+# It runs without the migration lock's descriptor (9) and the snapshot's (8),
+# and its sleep ends with it: a leftover child holding either would keep the
+# lock, or the snapshot's transaction, after this script ends.
+copy_progress() {
+  local rows t n b est pct nap=""
+  trap 'if [ -n "$nap" ]; then kill "$nap" 2>/dev/null; fi; exit 0' TERM
+  while :; do
+    sleep "$COPY_PROGRESS_SECONDS" &
+    nap=$!
+    wait "$nap" || exit 0
+    nap=""
+    rows="$(psql_dst -c "
+      SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), p.tuples_processed, pg_size_pretty(p.bytes_processed)
+      FROM pg_stat_progress_copy p JOIN pg_class c ON c.oid = p.relid JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE p.command = 'COPY FROM' AND p.datname = current_database() ORDER BY 1" </dev/null 2>/dev/null)" || rows=""
+    while IFS=$'\t' read -r t n b; do
+      [ -n "$t" ] || continue
+      est="$(awk -F'\t' -v t="$t" '$1 == t { print $2; exit }' "$COPY_TMP/estimates")"
+      pct=""
+      if [ "${est:--1}" -gt 0 ]; then pct=" of ~$est ($(( n * 100 / est ))%)"; fi
+      log "progress: $t: pg_restore has loaded $n row(s)$pct, $b, on Render"
+    done <<<"$rows"
+    log "progress: $(grep -c . "$COPY_COPIED") of $total table(s) copied, $(( $(date +%s) - started ))s since the copy began"
+  done
+}
+
+log "copying $total table(s) ($size on Heroku) with $JOBS parallel job(s), largest first, using $("$PG_DUMP" --version) and $("$PG_RESTORE" --version)"
 started=$(date +%s)
+copy_progress 8>&- 9>&- &
+progress_pid=$!
 export COPY_SNAPSHOT="$snapshot" COPY_TMP PG_DUMP PG_RESTORE SRC_SERVICE DST_SERVICE PGSERVICEFILE COPY_TOTAL COPY_COPIED
 export -f copy_table log warn _log_line ts redact
 printf '%s\n' "$tables" | grep . | tr '\n' '\0' |
   xargs -0 -r -P "$JOBS" -I{} bash -c 'copy_table "$1"' copy_data {} 8>&- || true
+kill "$progress_pid" 2>/dev/null || true
+wait "$progress_pid" 2>/dev/null || true
 
 # The snapshot is no longer needed: end its transaction now, so Heroku's
 # vacuum isn't held back while the sync starts. In a subshell: if the session
