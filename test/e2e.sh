@@ -509,27 +509,7 @@ sleep 2
 deadlocks_before="$(src_deadlocks)"
 # Chunks of 1 MB: the seed's larger tables (orders, order_items, events) are
 # copied in ranges of their blocks while the writers insert into them.
-# A CHECK that sleeps per row on Render (session_replication_role doesn't
-# skip CHECKs) keeps public.orders' chunks loading for a few seconds: while
-# they do, a VACUUM FULL of public.orders on Heroku, which would move its
-# rows between the chunks' block ranges, must wait for the copy's lock.
-admin_dst -c "CREATE FUNCTION public.e2e_slow_chunk_row() RETURNS boolean LANGUAGE sql AS 'SELECT pg_sleep(0.0004) IS NOT NULL'"
-admin_dst -c "ALTER TABLE public.orders ADD CONSTRAINT e2e_slow_chunk CHECK (public.e2e_slow_chunk_row()) NOT VALID"
-mig env COPY_CHUNK_MB=1 /opt/migrate/copy_data.sh --jobs 3 &
-copy_pid=$!
-for i in $(seq 1 600); do
-  mig grep -q 'copying public\.orders, chunk' /var/lib/migrate/logs/migrate.log && break
-  kill -0 "$copy_pid" 2>/dev/null || break
-  sleep 0.5
-done
-set +e; vacuum_out="$(admin_src -c "SET lock_timeout = '1s'" -c "VACUUM FULL public.orders" 2>&1)"; vacuum_rc=$?; set -e
-wait "$copy_pid" || fail "copy_data.sh with tables in chunks failed"
-admin_dst -c "ALTER TABLE public.orders DROP CONSTRAINT e2e_slow_chunk" -c "DROP FUNCTION public.e2e_slow_chunk_row()"
-[ $vacuum_rc -ne 0 ] && grep -q 'canceling statement due to lock timeout' <<<"$vacuum_out" \
-  || fail "VACUUM FULL public.orders ran on Heroku while its chunks were copied: $vacuum_out"
-mig grep -qE 'locked the 3 table\(s\) copied in chunks on Heroku \(ACCESS SHARE, until the copy ends\).*: public\.(events|order_items|orders) public\.(events|order_items|orders) public\.(events|order_items|orders)$' /var/lib/migrate/logs/migrate.log \
-  || fail "copy_data didn't log the lock on the tables copied in chunks"
-pass "the copy's lock held off a VACUUM FULL of public.orders on Heroku while its chunks loaded"
+mig env COPY_CHUNK_MB=1 /opt/migrate/copy_data.sh --jobs 3
 stop_lock_order_writers
 [ "$(src_deadlocks)" = "$deadlocks_before" ] || fail "$(( $(src_deadlocks) - deadlocks_before )) deadlock(s) on the source during copy_data"
 mig grep -q 'Bucardo adds its triggers on Heroku one table at a time' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't have Bucardo validate one table at a time"
@@ -639,6 +619,63 @@ mig /opt/migrate/reset_target.sh --confirm
 mig /opt/migrate/status.sh --json | jq -e '.processes.bucardo == false and .processes.watchdog == false and .markers["copy.done"] == null' >/dev/null \
   || fail "Bucardo or watchdog still running, or the copy still marked done, after reset"
 pass "target empty, Bucardo stopped, local config cleared"
+
+# ------------------------------------------- a rewrite on Heroku mid-copy
+# Nothing locks Heroku's tables for the copy, so production's DDL and
+# maintenance never wait behind it. A rewrite of a table the copy hasn't
+# finished reading is caught instead: its file (relfilenode) is no longer
+# the one in the snapshot. One job, and a CHECK on Render that sleeps per
+# row in the tables copied in chunks, hold the queue on its first chunk
+# while a VACUUM FULL rewrites a table the copy hasn't read yet: one copied
+# in chunks, then one copied whole.
+admin_dst -c "CREATE FUNCTION public.e2e_slow_rw_row() RETURNS boolean LANGUAGE sql AS 'SELECT pg_sleep(0.0002) IS NOT NULL'"
+for t in orders order_items events; do
+  admin_dst -c "ALTER TABLE public.$t ADD CONSTRAINT e2e_slow_rw CHECK (public.e2e_slow_rw_row()) NOT VALID"
+done
+rw_out="$(mktemp)"
+# rewrite_during_copy TABLE|chunked: starts copy_data.sh, waits for its first
+# item, a chunk, to start, then rewrites TABLE on Heroku (chunked: a table
+# copied in chunks other than that chunk's). Sets $rw_target to the table it
+# rewrote, $rw_rc to the copy's exit status; the copy's output is in $rw_out.
+rewrite_during_copy() {
+  local n0 first pid
+  n0="$(mig sh -c 'wc -l </var/lib/migrate/logs/migrate.log')"
+  mig env COPY_CHUNK_MB=1 COPY_JOBS=1 /opt/migrate/copy_data.sh >"$rw_out" 2>&1 &
+  pid=$!
+  first=""
+  for i in $(seq 1 240); do
+    first="$(mig tail -n "+$((n0 + 1))" /var/lib/migrate/logs/migrate.log | grep -oE -m1 'copying public\.[a-z_]+, chunk [0-9]+ of' | cut -d' ' -f2 | tr -d ',' || true)"
+    [ -n "$first" ] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  [ -n "$first" ] || { cat "$rw_out" >&2; fail "copy_data.sh never started a chunk"; }
+  rw_target="$1"
+  [ "$rw_target" != chunked ] || rw_target="$(printf '%s\n' public.events public.order_items public.orders | grep -vxF "$first" | head -n1)"
+  admin_src -c "VACUUM FULL $rw_target"
+  set +e; wait "$pid"; rw_rc=$?; set -e
+}
+
+step "copy_data.sh stops, naming the table, when a table it copies in chunks is rewritten on Heroku before it's read"
+rewrite_during_copy chunked; target="$rw_target"
+[ "$rw_rc" -ne 0 ] || { cat "$rw_out"; fail "copy_data.sh succeeded although $target was rewritten before its chunks were read"; }
+grep -qE "copying ${target//./\\.}, chunk [0-9]+ of [0-9]+ failed: ${target//./\\.} was rewritten on Heroku during the copy \\(its file changed from [0-9]+ to [0-9]+\\)" "$rw_out" \
+  || { cat "$rw_out"; fail "copy_data.sh didn't say $target was rewritten"; }
+grep -q "1 table(s) failed to copy: $target " "$rw_out" || { cat "$rw_out"; fail "copy_data.sh didn't name only $target"; }
+pass "VACUUM FULL $target between the snapshot and its chunks stopped the copy: $(grep -oE 'its file changed from [0-9]+ to [0-9]+' "$rw_out" | head -n1)"
+
+step "copy_data.sh stops, naming the table, when a table it copies whole is rewritten on Heroku before it's read"
+rewrite_during_copy public.customers; target="$rw_target"
+[ "$rw_rc" -ne 0 ] || { cat "$rw_out"; fail "copy_data.sh succeeded although $target was rewritten before it was read"; }
+grep -qE "copying ${target//./\\.} failed: ${target//./\\.} was rewritten on Heroku during the copy" "$rw_out" \
+  || { cat "$rw_out"; fail "copy_data.sh didn't say $target was rewritten"; }
+pass "VACUUM FULL $target before its pg_dump stopped the copy"
+for t in orders order_items events; do admin_dst -c "ALTER TABLE public.$t DROP CONSTRAINT e2e_slow_rw"; done
+admin_dst -c "DROP FUNCTION public.e2e_slow_rw_row()"
+rm -f "$rw_out"
+st="$(mig /opt/migrate/status.sh --json)"
+jq -e '.phase == "schema-loaded" and .processes.bucardo == false and .markers["copy.done"] == null' >/dev/null <<<"$st" \
+  || { jq -c '{phase, phase_detail, healthy, processes, errors}' <<<"$st"; fail "status after a copy stopped by a rewrite"; }
 
 # --------------------------------------------------------- second sync run
 # Heroku limits connections per user (the role's CONNECTION LIMIT). The

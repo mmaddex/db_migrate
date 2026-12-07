@@ -256,12 +256,15 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
       table at once. Without chunks, a table that holds most of the data
       would keep one job busy long after the others have finished. A chunk
       uses one connection on each side, as a table does, so splitting adds
-      no connections. Raising `COPY_JOBS` does. Until the copy ends, it
-      holds an `ACCESS SHARE` lock on Heroku on each table it copies in
-      chunks, as `pg_dump` does on what it dumps. `VACUUM FULL`, `CLUSTER`,
-      `pg_repack`, `TRUNCATE` and `ALTER TABLE` on those tables wait for the
-      copy. If they ran between chunks, the rows they move to other blocks
-      would be missed or copied twice.
+      no connections. Raising `COPY_JOBS` does.
+      The copy holds no lock on Heroku for its whole length. Each read
+      locks its table (`ACCESS SHARE`, as any `SELECT` does) only while it
+      runs, and with chunks a read lasts one chunk, not the whole table. A
+      `VACUUM FULL`, `CLUSTER`, `pg_repack`, `TRUNCATE` or rewriting
+      `ALTER TABLE` on a table that is still being copied would move or hide
+      its rows. Each of those gives the table a new file (`relfilenode`), so
+      Copy data checks every table's file after reading it. If the file
+      changed since the snapshot, the copy stops and names the table.
       `COPY_CHUNK_MB` sets the chunk size. The default, `auto`, is the
       tables' total size divided by 8 × `COPY_JOBS`, between 1 GB and
       32 GB. `0` copies every table whole. Chunks need Heroku on Postgres

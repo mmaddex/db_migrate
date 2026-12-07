@@ -204,12 +204,17 @@ remove the key (**Remove replication keys**) and add it again.
    run the step again: it empties Render's tables with `TRUNCATE` and copies
    them all again. If only the sync failed to start, a rerun skips the copy.
 
-   Until the copy ends, Copy data holds an `ACCESS SHARE` lock on each table
-   it copies in chunks, as `pg_dump` does. `VACUUM FULL`, `CLUSTER`,
-   `pg_repack`, `TRUNCATE` and `ALTER TABLE` on those tables wait until the
-   copy ends, and your app's queries on that table wait behind them. Don't
-   schedule any of those during the copy. If one is already running when
-   the copy starts, Copy data stops after 30 seconds and says so.
+   Don't run `VACUUM FULL`, `CLUSTER`, `pg_repack`, `TRUNCATE` or an
+   `ALTER TABLE` that rewrites a table on Heroku during the copy. Copy data
+   holds no lock on your tables for the whole copy. Each read locks its
+   table (`ACCESS SHARE`, as any `SELECT` does) only while it runs, and for
+   a large table a read is one chunk. A migration that needs an exclusive
+   lock waits at most for that read, and your app's queries on the table
+   wait behind the migration, as they would behind any long query. If a
+   rewrite happens before Copy data has finished reading the table, the
+   copy stops with `<table> was rewritten on Heroku during the copy` and
+   you run Copy data again. A rewrite moves rows, so the copy could
+   otherwise miss some or copy others twice.
 
    For the whole copy, Copy data keeps a transaction open on Heroku.
    During that time, vacuum on Heroku can't remove rows that were deleted
