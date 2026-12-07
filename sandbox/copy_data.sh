@@ -410,10 +410,12 @@ copy_errors() { # DIR
 # look empty to the snapshot. Bucardo replays inserts, updates and deletes,
 # so it wouldn't repair either. The copy doesn't lock Heroku's tables to
 # prevent this, so the app's own DDL and maintenance never wait behind it:
-# it is found here instead, and the copy stops. Returns 1 and prints why if
-# the table changed or it can't tell.
+# it is found here instead, and the copy stops. The check is one short
+# connection to Heroku, opened once the read's own has closed, so it adds
+# none at a time; Heroku refusing it is tried again, as a copy is. Returns 1
+# and prints why if the table changed or it can't tell.
 copy_unchanged() { # TABLE DIR
-  local t="$1" d="$2" was now attempt=1
+  local t="$1" d="$2" was now err wait_s attempt=1 tries=$((COPY_RETRIES + 1))
   was="$(awk -F'\t' -v t="$t" '$1 == t { print $2; exit }' "$COPY_TMP/filenodes")"
   if [ -z "$was" ]; then
     echo "Heroku's snapshot has no file number for $t, so Copy data can't tell whether it was rewritten during the copy"
@@ -425,12 +427,16 @@ copy_unchanged() { # TABLE DIR
       echo "$t was rewritten on Heroku during the copy (its file changed from $was to ${now:-none}), as VACUUM FULL, CLUSTER, pg_repack, TRUNCATE or an ALTER TABLE that rewrites it does. Rows it moved may be missing on Render or copied twice. Run Copy data again once that's over"
       return 1
     fi
-    if [ "$attempt" -gt "$COPY_RETRIES" ] || ! connection_error "$d/filenode.err"; then
-      echo "could not check that $t wasn't rewritten on Heroku during the copy: $(redact <"$d/filenode.err" | grep -v '^[[:space:]]*$' | tail -n1)"
+    err="$(redact <"$d/filenode.err" | grep -v '^[[:space:]]*$' | tail -n1)"
+    if [ "$attempt" -ge "$tries" ] || ! connection_error "$d/filenode.err"; then
+      echo "could not check that $t wasn't rewritten on Heroku during the copy: ${err:-no error message}"
       return 1
     fi
-    sleep $(( attempt * COPY_RETRY_SECONDS ))
+    wait_s=$(( attempt * COPY_RETRY_SECONDS ))
+    warn "checking that $t wasn't rewritten on Heroku failed on a connection (attempt $attempt of $tries): ${err:-no error message}. Trying again in ${wait_s}s"
+    sleep "$wait_s"
     attempt=$((attempt + 1))
+    log "checking that $t wasn't rewritten on Heroku again (attempt $attempt of $tries)"
   done
 }
 

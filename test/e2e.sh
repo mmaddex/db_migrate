@@ -726,9 +726,10 @@ src -c "ANALYZE public.orders"
 admin_dst -c "CREATE FUNCTION public.e2e_slow_row() RETURNS boolean LANGUAGE sql AS 'SELECT pg_sleep(0.0004) IS NOT NULL'"
 admin_dst -c "ALTER TABLE public.orders ADD CONSTRAINT e2e_slow CHECK (public.e2e_slow_row()) NOT VALID"
 # One table at a time. Once public.orders is loading, Heroku's user may have
-# no more connections than the snapshot's: the next table's pg_dump is
-# refused ("too many connections for role"), and copy_data must try it again
-# once the limit is lifted.
+# no more connections than the snapshot's: the next connection copy_data
+# opens on Heroku, the check that public.orders wasn't rewritten or the next
+# table's pg_dump, is refused ("too many connections for role"), and
+# copy_data must try it again once the limit is lifted.
 mig env COPY_PROGRESS_SECONDS=1 COPY_JOBS=1 COPY_RETRY_SECONDS=2 /opt/migrate/job.sh start copy_data.sh >/dev/null
 wait_job_log() { # wait_job_log REGEX SECONDS
   local deadline=$(( $(date +%s) + $2 ))
@@ -740,7 +741,7 @@ wait_job_log() { # wait_job_log REGEX SECONDS
 wait_job_log '^pg_restore\[public\.orders\]: processing data for table "public\.orders"' 300 \
   || { mig /opt/migrate/job.sh tail copy_data.sh 30; fail "the rerun never loaded public.orders"; }
 admin_src -c "ALTER ROLE app CONNECTION LIMIT 1"
-if ! wait_job_log 'copying [a-z_]+\.[a-z_]+ failed on a connection \(attempt 1 of 6\): .*too many connections for role "app"\. Trying again in 2s' 120; then
+if ! wait_job_log '(copying|checking that) [a-z_]+\.[a-z_]+ (wasn.t rewritten on Heroku )?failed on a connection \(attempt 1 of 6\): .*too many connections for role "app"\. Trying again in 2s' 120; then
   admin_src -c "ALTER ROLE app CONNECTION LIMIT -1"
   mig /opt/migrate/job.sh tail copy_data.sh 30; fail "copy_data didn't try again a table whose connection Heroku refused"
 fi
@@ -749,11 +750,17 @@ set +e; mig /opt/migrate/job.sh wait copy_data.sh 600; rc=$?; set -e
 copy_log="$(mig /opt/migrate/job.sh log copy_data.sh 0)"
 admin_dst -c "ALTER TABLE public.orders DROP CONSTRAINT e2e_slow" -c "DROP FUNCTION public.e2e_slow_row()"
 [ $rc = 0 ] || { printf '%s\n' "$copy_log" | tail -40; fail "the rerun of copy_data.sh failed"; }
-retried="$(grep -oE -m1 'copying [a-z_]+\.[a-z_]+ failed on a connection' <<<"$copy_log" | cut -d' ' -f2)"
-for want in "copying ${retried//./\\.} again \\(attempt [2-6] of 6\\)" "copied ${retried//./\\.} in [0-9]+s"; do
+refused="$(grep -oE -m1 '(copying|checking that) [a-z_]+\.[a-z_]+ (wasn.t rewritten on Heroku )?failed on a connection' <<<"$copy_log")"
+retried="$(cut -d' ' -f2 <<<"$refused")"
+[ "$retried" != that ] || retried="$(cut -d' ' -f3 <<<"$refused")"
+case "$refused" in
+  copying*) again="copying ${retried//./\\.} again \\(attempt [2-6] of 6\\)" ;;
+  *) again="checking that ${retried//./\\.} wasn't rewritten on Heroku again \\(attempt [2-6] of 6\\)" ;;
+esac
+for want in "$again" "copied ${retried//./\\.} in [0-9]+s"; do
   grep -qE -- "$want" <<<"$copy_log" || { printf '%s\n' "$copy_log" | grep -v '^[[:space:]]*$' | tail -40; fail "copy_data's job log lacks: $want"; }
 done
-pass "Heroku refused $retried's connection; copy_data tried it again and copied it: $(grep -oE -m1 "copying ${retried//./\\.} again \\(attempt [0-9]+ of 6\\)" <<<"$copy_log")"
+pass "Heroku refused a connection for $retried; copy_data tried again and copied it: $(grep -oE -m1 -- "$again" <<<"$copy_log")"
 [ "$(dst -c "SELECT pg_relation_filenode('public.products')")" != "$filenode" ] || fail "the rerun didn't empty public.products with TRUNCATE"
 for want in 'using pg_dump \(PostgreSQL\) [0-9.]+.* and pg_restore \(PostgreSQL\) [0-9.]+' \
             'copying public\.orders \(~[0-9]+ rows, [0-9]+ [kMG]?B on Heroku\): pg_dump --snapshot=[0-9A-F-]+ --data-only --format=custom --compress=0 --table=public\.orders \| pg_restore --data-only --single-transaction --verbose' \
