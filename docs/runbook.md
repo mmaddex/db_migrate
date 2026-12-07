@@ -204,6 +204,13 @@ remove the key (**Remove replication keys**) and add it again.
    run the step again: it empties Render's tables with `TRUNCATE` and copies
    them all again. If only the sync failed to start, a rerun skips the copy.
 
+   Until the copy ends, Copy data holds an `ACCESS SHARE` lock on each table
+   it copies in chunks, as `pg_dump` does. `VACUUM FULL`, `CLUSTER`,
+   `pg_repack`, `TRUNCATE` and `ALTER TABLE` on those tables wait until the
+   copy ends, and your app's queries on that table wait behind them. Don't
+   schedule any of those during the copy. If one is already running when
+   the copy starts, Copy data stops after 30 seconds and says so.
+
    For the whole copy, Copy data keeps a transaction open on Heroku.
    During that time, vacuum on Heroku can't remove rows that were deleted
    or updated after the copy began, and Bucardo's delta tables grow with each

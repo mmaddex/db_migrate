@@ -509,7 +509,27 @@ sleep 2
 deadlocks_before="$(src_deadlocks)"
 # Chunks of 1 MB: the seed's larger tables (orders, order_items, events) are
 # copied in ranges of their blocks while the writers insert into them.
-mig env COPY_CHUNK_MB=1 /opt/migrate/copy_data.sh --jobs 3
+# A CHECK that sleeps per row on Render (session_replication_role doesn't
+# skip CHECKs) keeps public.orders' chunks loading for a few seconds: while
+# they do, a VACUUM FULL of public.orders on Heroku, which would move its
+# rows between the chunks' block ranges, must wait for the copy's lock.
+admin_dst -c "CREATE FUNCTION public.e2e_slow_chunk_row() RETURNS boolean LANGUAGE sql AS 'SELECT pg_sleep(0.0004) IS NOT NULL'"
+admin_dst -c "ALTER TABLE public.orders ADD CONSTRAINT e2e_slow_chunk CHECK (public.e2e_slow_chunk_row()) NOT VALID"
+mig env COPY_CHUNK_MB=1 /opt/migrate/copy_data.sh --jobs 3 &
+copy_pid=$!
+for i in $(seq 1 600); do
+  mig grep -q 'copying public\.orders, chunk' /var/lib/migrate/logs/migrate.log && break
+  kill -0 "$copy_pid" 2>/dev/null || break
+  sleep 0.5
+done
+set +e; vacuum_out="$(admin_src -c "SET lock_timeout = '1s'" -c "VACUUM FULL public.orders" 2>&1)"; vacuum_rc=$?; set -e
+wait "$copy_pid" || fail "copy_data.sh with tables in chunks failed"
+admin_dst -c "ALTER TABLE public.orders DROP CONSTRAINT e2e_slow_chunk" -c "DROP FUNCTION public.e2e_slow_chunk_row()"
+[ $vacuum_rc -ne 0 ] && grep -q 'canceling statement due to lock timeout' <<<"$vacuum_out" \
+  || fail "VACUUM FULL public.orders ran on Heroku while its chunks were copied: $vacuum_out"
+mig grep -qE 'locked the 3 table\(s\) copied in chunks on Heroku \(ACCESS SHARE, until the copy ends\).*: public\.(events|order_items|orders) public\.(events|order_items|orders) public\.(events|order_items|orders)$' /var/lib/migrate/logs/migrate.log \
+  || fail "copy_data didn't log the lock on the tables copied in chunks"
+pass "the copy's lock held off a VACUUM FULL of public.orders on Heroku while its chunks loaded"
 stop_lock_order_writers
 [ "$(src_deadlocks)" = "$deadlocks_before" ] || fail "$(( $(src_deadlocks) - deadlocks_before )) deadlock(s) on the source during copy_data"
 mig grep -q 'Bucardo adds its triggers on Heroku one table at a time' /var/lib/migrate/logs/migrate.log || fail "copy_data didn't have Bucardo validate one table at a time"

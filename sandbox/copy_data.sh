@@ -62,9 +62,13 @@
 # COPY (SELECT ... FROM ONLY t WHERE ctid >= '(a,0)' AND ctid < '(b,0)') in a
 # transaction that imports the snapshot, piped into COPY t FROM STDIN on
 # Render in one transaction. The ranges cover every block from 0 up, the last
-# with no end, so every row in the snapshot is in exactly one chunk. The
-# table counts as copied once all its chunks are. A chunk uses one
-# connection on each side, like a table, so splitting adds none.
+# with no end, so every row in the snapshot is in exactly one chunk. That
+# holds only while nothing moves the table's rows to other blocks between
+# its chunks, so the snapshot's transaction locks the tables copied in
+# chunks (ACCESS SHARE) until the copy ends: VACUUM FULL, CLUSTER, pg_repack
+# and ALTER TABLE on them wait for it. The table counts as copied once all
+# its chunks are. A chunk uses one connection on each side, like a table, so
+# splitting adds none.
 #
 # Why not Bucardo's onetimecopy: it copies one table at a time through
 # Bucardo, and a copy that restarts (Bucardo or a database restarting
@@ -280,11 +284,27 @@ mkfifo "$COPY_TMP/snapshot.sql"
 psql_src -f - <"$COPY_TMP/snapshot.sql" >/dev/null 2>"$COPY_TMP/snapshot.err" &
 snap_pid=$!
 exec 8>"$COPY_TMP/snapshot.sql"
+# The tables copied in chunks are locked first, ACCESS SHARE as pg_dump
+# locks what it dumps, and stay locked until the copy ends. Their chunks run
+# at different times, and VACUUM FULL, CLUSTER, pg_repack or a rewriting
+# ALTER TABLE in between would move rows to other blocks: the chunks still to
+# come would miss some and read others twice, and Bucardo, which replays
+# inserts, updates and deletes, wouldn't notice. A table copied whole is
+# read by one statement, which holds the lock itself. LOCK comes before the
+# first SELECT, which takes the snapshot, so the snapshot is from after any
+# rewrite that held the lock up. lock_timeout is short of the 60 seconds the
+# loop below waits for the snapshot.
+lock_sql=""
+split_tables="$(awk -F'\t' '$3 > 1 && $2 == 1 { print $1 }' "$COPY_TMP/plan")"
+if [ -n "$split_tables" ]; then
+  lock_sql="SET LOCAL lock_timeout = '30s'; LOCK TABLE $(sed 's/^/ONLY /' <<<"$split_tables" | paste -sd, - | sed 's/,/, /g') IN ACCESS SHARE MODE; SET LOCAL lock_timeout = 0;"
+fi
 # The snapshot's transaction list goes first, in the same transaction: under
 # REPEATABLE READ both statements see the same snapshot, and once the ID is
 # there, the list is too.
 printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" \
   "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;" \
+  "$lock_sql" \
   "SELECT pg_current_snapshot() \\g $COPY_TMP/snapshot.xids" \
   "SELECT pg_export_snapshot() \\g $COPY_TMP/snapshot.id" >&8
 snapshot=""
@@ -297,7 +317,11 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 case "$snapshot" in
-  ''|*[!0-9A-Fa-f-]*) die "could not export a snapshot on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')" ;;
+  ''|*[!0-9A-Fa-f-]*)
+    if [ -n "$split_tables" ] && grep -q 'lock timeout' "$COPY_TMP/snapshot.err" 2>/dev/null; then
+      die "could not lock the tables copied in chunks on Heroku within 30 seconds: something holds or waits for an exclusive lock on one ($(paste -sd' ' - <<<"$split_tables")), such as a schema migration, VACUUM FULL, CLUSTER or pg_repack. Run Copy data again once it has finished"
+    fi
+    die "could not export a snapshot on Heroku: $(redact <"$COPY_TMP/snapshot.err" | tr -s '\n' ' ')" ;;
 esac
 xids="$(tr -d '[:space:]' <"$COPY_TMP/snapshot.xids" 2>/dev/null || true)"
 case "$xids" in
@@ -309,6 +333,9 @@ esac
 # if its transaction is visible in this snapshot.
 printf '%s\n' "$xids" >"$STATE_DIR/copy.snapshot"
 log "snapshot $snapshot exported on Heroku, after Bucardo's triggers were in place"
+if [ -n "$split_tables" ]; then
+  log "locked the $(grep -c . <<<"$split_tables") table(s) copied in chunks on Heroku (ACCESS SHARE, until the copy ends), so no VACUUM FULL, CLUSTER, pg_repack or ALTER TABLE moves their rows between chunks: $(paste -sd' ' - <<<"$split_tables")"
+fi
 
 # --------------------------------------------------------------- 4. copy
 # Copies one table: pg_dump of its rows in the snapshot, piped into
