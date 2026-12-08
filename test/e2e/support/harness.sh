@@ -27,6 +27,7 @@ COMPOSE=(docker compose -f test/docker-compose.yml)
 
 start_harness() {
   E2E_STATE="$(mktemp -d)"
+  in_background clean_up clean_up_once_the_spec_ends
   "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   # Built with plain BuildKit, which takes the CA bundle as a secret directly.
   # Compose builds through bake, which won't read a file outside the project
@@ -44,10 +45,23 @@ start_harness() {
 }
 
 stop_harness() {
+  stop_background clean_up
+  clean_up
+}
+
+# Stops the writers, and removes the containers unless KEEP=1.
+clean_up() {
   stop_writer
   stop_background_lock_order_writers
   if [ "${KEEP:-0}" != 1 ]; then "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; fi
   rm -rf "$E2E_STATE"
+}
+
+# A run that stops without AfterAll, as --fail-fast stops one at its first
+# failure, still cleans up: once the spec's shell is gone.
+clean_up_once_the_spec_ends() {
+  while spec_running; do sleep 1; done
+  clean_up
 }
 
 # ------------------------------------------------- the migration container
@@ -264,7 +278,7 @@ UPDATE public.settings SET value = value || '.' WHERE name = 'setting_' || (1 + 
 UPDATE public.audit_log SET message = message || ' (seen)' WHERE mig_id = (SELECT min(mig_id) FROM public.audit_log WHERE message LIKE 'seed%' AND message NOT LIKE '%(seen)');
 "
 write_forever() {
-  while :; do heroku_psql "$WRITE_SQL" >/dev/null 2>&1 || true; sleep 0.2; done
+  while spec_running; do heroku_psql "$WRITE_SQL" >/dev/null 2>&1 || true; sleep 0.2; done
 }
 start_writer() { in_background writer write_forever; }
 stop_writer() { stop_background writer; }
@@ -283,7 +297,7 @@ LOCK_ORDER_SQL="DO \$\$ BEGIN FOR i IN 1..10 LOOP
   COMMIT;
 END LOOP; END \$\$;"
 lock_in_the_other_order_forever() {
-  while :; do heroku_psql "$LOCK_ORDER_SQL" >/dev/null 2>&1 || true; done
+  while spec_running; do heroku_psql "$LOCK_ORDER_SQL" >/dev/null 2>&1 || true; done
 }
 start_lock_order_writers() {
   local n

@@ -32,10 +32,21 @@ stop_background() {
   rm -f "$pidfile"
   kill "$pid" 2>/dev/null || return 0
   for _ in $(seq 1 50); do
-    kill -0 "$pid" 2>/dev/null || return 0
+    alive "$pid" || return 0
     sleep 0.1
   done
 }
+
+# alive PID: the process runs. Not a zombie, which kill -0 can't tell apart:
+# what in_background starts outlives the group that started it.
+alive() {
+  case "$(ps -o stat= -p "$1" 2>/dev/null)" in '' | Z*) return 1 ;; esac
+}
+
+# spec_running: the spec's shell still runs. $$ is that shell in all its
+# subshells, what in_background starts included. A run --fail-fast stops
+# ends that shell without running AfterAll.
+spec_running() { alive "$$"; }
 
 # remember NAME VALUE, recall NAME: a value one example group finds and a
 # later one uses. (Each group runs in a subshell of its own.)
