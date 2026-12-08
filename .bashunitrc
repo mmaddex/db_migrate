@@ -1,0 +1,3 @@
+# bashunit (https://bashunit.com): `bashunit` from the repository root runs
+# every unit test in test/unit. Install it with test/install_tools.sh.
+BASHUNIT_DEFAULT_PATH=test/unit

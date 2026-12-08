@@ -1,7 +1,7 @@
 # Local test harness: Heroku-like source, Render-like target (with and
 # without the session_replication_role grant), and the migration image.
 #
-#   test/e2e.sh    builds the image (pg-migrate:test), then starts this
+#   shellspec test/e2e/migration_spec.sh   builds the image (pg-migrate:test), then starts this
 #
 # Versions: SOURCE_PG_MAJOR is Heroku's major, TARGET_PG_MAJOR is Render's.
 # The image is built with the Dockerfile's defaults, as in production: client
@@ -50,7 +50,7 @@ services:
     environment:
       POSTGRES_PASSWORD: admin-secret
       POSTGRES_DB: postgres
-      # test/e2e.sh sets "no" for E2E_SUPERUSER=yes.
+      # test/e2e/support/harness.sh sets "no" for E2E_SUPERUSER=yes.
       GRANT_REPLICA_ROLE: ${TARGET_GRANT_REPLICA_ROLE:-yes}
     volumes: &target-volumes
       - ./target:/docker-entrypoint-initdb.d:ro
@@ -97,7 +97,7 @@ services:
     env_file: migration.test.env
     environment:
       # The Render superuser password and its SCRAM verifier, as the app
-      # gives every sandbox; test/e2e.sh sets them.
+      # gives every sandbox; test/e2e/support/harness.sh sets them.
       RENDER_SUPERUSER_PASSWORD: ${RENDER_SUPERUSER_PASSWORD:-}
       RENDER_SUPERUSER_VERIFIER: ${RENDER_SUPERUSER_VERIFIER:-}
     depends_on:

@@ -6,7 +6,7 @@
 # Do not rely on image ENV, ENTRYPOINT or CMD: a Render sandbox may not apply
 # them. Everything a script needs is set here.
 #
-# Also sourced outside the image by test/unit_lib.sh.
+# Also sourced outside the image by the unit tests in test/unit.
 
 MIGRATE_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export MIGRATE_HOME

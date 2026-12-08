@@ -23,7 +23,7 @@ Record the answers in the Results section below.
 
 | Question | Why it matters | Assumed until confirmed |
 |---|---|---|
-| Exec user | Postgres refuses to run as root. As root, the scripts re-exec as `postgres` with `runuser`. | Either works; `test/e2e.sh` runs as both `root` and `postgres`. |
+| Exec user | Postgres refuses to run as root. As root, the scripts re-exec as `postgres` with `runuser`. | Either works; `test/e2e/migration_spec.sh` runs as both `root` and `postgres`. |
 | Build sandbox is root or has passwordless sudo | `buildkitd` needs it. | Root. `build_image.sh` fails with a clear message otherwise. |
 | Default image has `curl` or `wget`, and `tar` | The build downloads BuildKit. | Yes. |
 | Gateway CA trusted in the build sandbox | Credential brokering injects headers into HTTPS, so the broker terminates TLS. BuildKit uses the system trust store (or `SSL_CERT_FILE`). | Trusted by the default image. The build log prints `SSL_CERT_FILE`. |

@@ -114,8 +114,8 @@ uses that, without changing Bucardo:
 A rerun skips the tables that already have the sync's triggers and finishes
 the rest. Each validation logs in to both databases again, so on a schema
 with hundreds of tables this step takes minutes rather than seconds.
-`test/e2e.sh` runs Start sync while writers lock two tables in the opposite
-order to Bucardo's, and checks that Heroku records no deadlock.
+`test/e2e/migration_spec.sh` runs Start sync while writers lock two tables in
+the opposite order to Bucardo's, and checks that Heroku records no deadlock.
 
 ### Why a Render Workflow
 

@@ -1,0 +1,10 @@
+# ShellSpec (https://shellspec.info): `shellspec` from the repository root
+# runs the end-to-end specs in test/e2e; name one to run only it, e.g.
+# `shellspec test/e2e/migration_spec.sh`. Install it with test/install_tools.sh.
+--shell bash
+--default-path test/e2e
+--helperdir test/e2e
+--require spec_helper
+--format documentation
+# Each step builds on the one before, so stop at the first failure.
+--fail-fast

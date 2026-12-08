@@ -6,8 +6,8 @@
 # Rules every helper follows:
 #   * Never print a connection URL or password. Use `redact` on any output
 #     that might echo one (psql errors, Bucardo logs).
-#   * Stay portable bash (no associative arrays or mapfile): test/unit_lib.sh
-#     runs these helpers outside the image too.
+#   * Stay portable bash (no associative arrays or mapfile): the unit tests
+#     in test/unit run these helpers outside the image too.
 
 # ---------------------------------------------------------------- logging --
 

@@ -18,3 +18,7 @@ node_modules/
 # OS / editor noise
 .DS_Store
 *.swp
+
+# Test frameworks (test/install_tools.sh) and bashunit's --rerun-failed list
+test/.tools/
+.bashunit/
