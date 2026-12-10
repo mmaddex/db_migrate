@@ -149,6 +149,9 @@ web app ──create──▶ build sandbox (Render default image, group pg-migr
 
 ## How a migration works
 
+[docs/how-it-works.md](docs/how-it-works.md) walks through each step's SQL,
+with links to the source.
+
 1. **Preflight** checks both databases read-only. It blocks on missing
    trigger-disable permission (`SET session_replication_role`), tables
    without a key Bucardo can use, extensions the schema uses that Render
